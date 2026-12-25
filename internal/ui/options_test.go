@@ -162,14 +162,18 @@ func TestNightOwlPaletteAndComposerBreathingRow(t *testing.T) {
 		t.Error("view missing Night Owl #82AAFF accent")
 	}
 
-	// Composer should have a blank breathing row between the textarea and metadata row.
+	// Composer should have a blank canvas gap above it and a breathing row between
+	// the textarea and metadata row.
 	comp := strings.Split(ansi.Strip(m.composerView()), "\n")
-	// Expected rows: [0] top pad, [1] prompt line, [2] breathing pad, [3] metadata line, [4] bottom cap
-	if len(comp) != 5 {
-		t.Fatalf("single-line composer has %d rows, want 5 (including breathing row):\n%s", len(comp), strings.Join(comp, "\n"))
+	// Expected rows: [0] outer gap, [1] top pad, [2] prompt line, [3] breathing pad, [4] metadata line, [5] bottom cap
+	if len(comp) != 6 {
+		t.Fatalf("single-line composer has %d rows, want 6 (including outer gap and breathing row):\n%s", len(comp), strings.Join(comp, "\n"))
 	}
-	if strings.TrimSpace(strings.Trim(comp[2], " ┃")) != "" {
-		t.Fatalf("row 2 between input and metadata is not blank breathing space: %q", comp[2])
+	if strings.TrimSpace(comp[0]) != "" {
+		t.Fatalf("row 0 above composer card is not blank gap space: %q", comp[0])
+	}
+	if strings.TrimSpace(strings.Trim(comp[3], " ┃")) != "" {
+		t.Fatalf("row 3 between input and metadata is not blank breathing space: %q", comp[3])
 	}
 }
 

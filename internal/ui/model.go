@@ -2035,6 +2035,9 @@ func (m *model) composerView() string {
 
 	var rows []string
 
+	// Breathing room between the last visible transcript line and the composer card.
+	rows = append(rows, paintCanvas("", w))
+
 	// Floating slash command or @file mention autocomplete directly above composer.
 	if pal := m.paletteView(outerPad, cardW); len(pal) > 0 {
 		rows = append(rows, pal...)

@@ -305,7 +305,7 @@ func absInt(n int) int {
 // composerView() (autocomplete palette/mentions + plan strip + queue strip + top spacer).
 func (m *model) composerPrefixRows() int {
 	outerPad, cardW, _ := m.composerGeometry()
-	rows := 0
+	rows := 1 // blank canvas breathing row above the composer
 	if pal := m.paletteView(outerPad, cardW); len(pal) > 0 {
 		rows += len(pal)
 	} else if men := m.mentionView(outerPad, cardW); len(men) > 0 {
