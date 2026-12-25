@@ -489,6 +489,7 @@ func (m *model) finishAttach() {
 	m.turnUsage = nil
 	m.cancelling = false
 	m.queue = nil
+	m.attachments = nil
 	for _, u := range m.replay {
 		m.applyUpdate(u)
 	}

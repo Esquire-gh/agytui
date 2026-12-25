@@ -173,7 +173,7 @@ func TestPromptQueueWhileBusyAndUpArrowPop(t *testing.T) {
 	m.input.SetValue("follow up task")
 	m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 
-	if len(m.queue) != 1 || m.queue[0] != "follow up task" {
+	if len(m.queue) != 1 || m.queue[0].text != "follow up task" {
 		t.Fatalf("expected queued prompt, got %+v", m.queue)
 	}
 	if m.input.Value() != "" {

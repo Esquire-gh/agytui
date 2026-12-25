@@ -76,12 +76,17 @@ func main() {
 	var agent string
 	var cwd string
 	var resume string
+	var conversation string
 	var cont bool
 	flag.StringVar(&agent, "agent", "agy acp", "agent command to spawn")
 	flag.StringVar(&cwd, "cwd", "", "working directory for the session (default: current directory)")
 	flag.StringVar(&resume, "resume", "", "open an existing session by id")
+	flag.StringVar(&conversation, "conversation", "", "alias for -resume (matches agy --conversation)")
 	flag.BoolVar(&cont, "continue", false, "open the most recent session for this folder")
 	flag.Parse()
+	if resume == "" && conversation != "" {
+		resume = conversation
+	}
 
 	if cwd == "" {
 		wd, err := os.Getwd()

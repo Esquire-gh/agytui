@@ -91,11 +91,13 @@ type model struct {
 	msel     int
 	mstart   int
 
-	// prompt history & follow-up queue
-	history   []string
-	histIdx   int
-	histDraft string
-	queue     []string
+	// prompt history, attachments & follow-up queue
+	history     []string
+	histIdx     int
+	histDraft   string
+	queue       []queuedPrompt
+	attachments []imageAttachment
+	clipImgSeq  int
 
 	// session & capabilities
 	sessionID string
@@ -323,12 +325,16 @@ func (m *model) hasActiveShell() bool {
 }
 
 func (m *model) submit(text string) tea.Cmd {
+	return m.submitPrompt(text, nil)
+}
+
+func (m *model) submitPrompt(text string, images []imageAttachment) tea.Cmd {
 	text = strings.TrimSpace(text)
-	if text == "" {
+	if text == "" && len(images) == 0 {
 		return nil
 	}
 	// Inline local shell: `!git status` runs directly in cwd without consuming agent quota.
-	if strings.HasPrefix(text, "!") && len(strings.TrimSpace(text[1:])) > 0 {
+	if len(images) == 0 && strings.HasPrefix(text, "!") && len(strings.TrimSpace(text[1:])) > 0 {
 		m.recordHistory(text)
 		cmd := m.runLocalShell(text[1:])
 		if cmd == nil {
@@ -340,18 +346,36 @@ func (m *model) submit(text string) tea.Cmd {
 		m.notice("still opening a session")
 		return nil
 	}
-	if handled, cmd := m.slash(text); handled {
-		return cmd
+	if len(images) == 0 {
+		if handled, cmd := m.slash(text); handled {
+			return cmd
+		}
 	}
-	m.recordHistory(text)
+	if text != "" {
+		m.recordHistory(text)
+	}
 	if m.busy {
-		// Queue follow-up prompts while the agent is working; they fire in FIFO order
-		// once the current turn finishes.
-		m.queue = append(m.queue, text)
+		// Queue follow-up prompts (with any attached images) while the agent works;
+		// they fire in FIFO order once the current turn finishes.
+		m.queue = append(m.queue, queuedPrompt{text: text, images: images})
 		return nil
 	}
 
-	m.blocks = append(m.blocks, &block{kind: bkUser, text: text})
+	var imgLabels []string
+	promptBlocks := make([]map[string]any, 0, len(images)+1)
+	for _, img := range images {
+		imgLabels = append(imgLabels, img.label())
+		promptBlocks = append(promptBlocks, img.toPromptBlock())
+	}
+	promptText := text
+	if promptText == "" && len(images) > 0 {
+		promptText = "Inspect the attached image."
+	}
+	if promptText != "" {
+		promptBlocks = append(promptBlocks, map[string]any{"type": "text", "text": promptText})
+	}
+
+	m.blocks = append(m.blocks, &block{kind: bkUser, text: text, images: imgLabels})
 	m.busy = true
 	m.cancelling = false
 	m.turnUsage = nil
@@ -367,11 +391,11 @@ func (m *model) submit(text string) tea.Cmd {
 	return tea.Batch(tick(), func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		debugf("prompt start sid=%s", sid)
+		debugf("prompt start sid=%s images=%d", sid, len(images))
 		var res acp.PromptResult
 		err := c.Call(ctx, "session/prompt", map[string]any{
 			"sessionId": sid,
-			"prompt":    []map[string]any{{"type": "text", "text": text}},
+			"prompt":    promptBlocks,
 		}, &res)
 		debugf("prompt done stop=%s err=%v", res.StopReason, err)
 		return turnDoneMsg{started: start, res: res, err: err}
@@ -411,6 +435,8 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 		return true, nil
 	case "/copy":
 		return true, m.copyLastResponse()
+	case "/image", "/attach":
+		return true, m.attachImageCommand(arg)
 	case "/editor":
 		return true, m.openExternalEditor()
 	case "/context":
@@ -632,16 +658,18 @@ func (m *model) notice(s string) {
 
 func (m *model) submitInput() tea.Cmd {
 	v := m.input.Value()
-	if strings.TrimSpace(v) == "" {
+	if strings.TrimSpace(v) == "" && len(m.attachments) == 0 {
 		return nil
 	}
+	imgs := m.attachments
+	m.attachments = nil
 	m.input.Reset()
 	m.input.SetHeight(1)
 	m.prompt = nil
 	m.psel = 0
 	m.mentions = nil
 	m.msel = 0
-	return m.submit(v)
+	return m.submitPrompt(v, imgs)
 }
 
 // inputMultiline reports whether the composer currently spans more than one
@@ -706,7 +734,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"resume", "new", "fork", "model", "mode", "effort", "thinking", "copy", "editor", "context", "clear", "help", "quit"} {
+	for _, n := range []string{"resume", "new", "fork", "model", "mode", "effort", "image", "thinking", "copy", "editor", "context", "clear", "help", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -721,7 +749,7 @@ func (m *model) allCommands() []string {
 
 func isBuiltInSlash(cmd string) bool {
 	switch strings.ToLower(strings.TrimSpace(cmd)) {
-	case "/sessions", "/resume", "/new", "/fork", "/model", "/mode", "/effort", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
+	case "/sessions", "/resume", "/new", "/fork", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
 		return true
 	}
 	return false
@@ -741,6 +769,8 @@ func (m *model) commandDesc(cmd string) string {
 		return "default · accept-edits · auto · plan"
 	case "/effort":
 		return "low · medium · high · xhigh"
+	case "/image", "/attach":
+		return "attach image file or clipboard screenshot"
 	case "/thinking":
 		return "toggle expanded thinking traces"
 	case "/copy":
@@ -870,7 +900,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !cancelled && msg.err == nil && len(m.queue) > 0 {
 			next := m.queue[0]
 			m.queue = m.queue[1:]
-			if cmd := m.submit(next); cmd != nil {
+			if cmd := m.submitPrompt(next.text, next.images); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
 		}
@@ -918,6 +948,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cost = ""
 		m.turnUsage = nil
 		m.queue = nil
+		m.attachments = nil
 		m.cancelling = false
 		m.notice("started a new session " + shortID(m.sessionID))
 		return m, m.prefetchSessions("cwd")
@@ -977,6 +1008,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.focusKey = ""
 		}
 		m.sel.clear()
+		// Drag-and-drop image file(s) from Finder/Desktop into the terminal sends
+		// the escaped file path(s) as a PasteMsg. Attach them directly as images.
+		if paths := extractPastedImagePaths(msg.Content, m.cwd); len(paths) > 0 {
+			return m, m.attachImagePaths(paths)
+		}
 		if m.input.HasSelection() {
 			m.input.DeleteSelection()
 		}
@@ -1147,12 +1183,18 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if k != "ctrl+x" {
 			return m, nil
 		}
-	case "super+v", "cmd+v":
-		return m, m.pasteFromClipboard()
+	case "super+v", "cmd+v", "ctrl+v":
+		return m, m.handleSmartPaste()
 	case "super+a", "cmd+a":
 		m.sel.clear()
 		m.input.SelectAll()
 		return m, nil
+	case "backspace":
+		if m.input.Value() == "" && len(m.attachments) > 0 {
+			removed := m.attachments[len(m.attachments)-1]
+			m.attachments = m.attachments[:len(m.attachments)-1]
+			return m, m.showToast("removed " + removed.name)
+		}
 	case "esc":
 		if m.sel.hasRange() {
 			m.sel.clear()
@@ -1188,6 +1230,11 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.msel = 0
 			m.histIdx = -1
 			return m, nil
+		}
+		if len(m.attachments) > 0 {
+			n := len(m.attachments)
+			m.attachments = nil
+			return m, m.showToast(fmt.Sprintf("cleared %d attached image(s)", n))
 		}
 		if len(m.queue) > 0 {
 			m.queue = nil
@@ -1258,12 +1305,15 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		// When prompts are queued and composer is empty, Up pops the last queued
-		// prompt back into the composer for quick editing.
+		// prompt (and any attached images) back into the composer for quick editing.
 		if m.input.Value() == "" && len(m.queue) > 0 {
 			last := m.queue[len(m.queue)-1]
 			m.queue = m.queue[:len(m.queue)-1]
-			m.input.SetValue(last)
+			m.input.SetValue(last.text)
 			m.input.MoveToEnd()
+			if len(last.images) > 0 {
+				m.attachments = append(m.attachments, last.images...)
+			}
 			m.updateCompletions()
 			return m, nil
 		}
@@ -1964,6 +2014,11 @@ func (m *model) composerView() string {
 		rows = append(rows, qStrip...)
 	}
 
+	// Pending image attachment chips (clipboard screenshots or dropped files).
+	if aStrip := m.attachmentStripView(outerPad, cardW); len(aStrip) > 0 {
+		rows = append(rows, aStrip...)
+	}
+
 	// Top subtle spacing inside the composer card
 	rows = append(rows, paintCanvas(margin+rail+paintPanel("", bodyW), w))
 
@@ -2386,6 +2441,7 @@ const helpText = `built-in commands
   /model [name]    switch model
   /mode [name]     default · accept-edits · auto · plan
   /effort [level]  low · medium · high · xhigh
+  /image [path]    attach an image file or clipboard screenshot (or /image clear)
   /thinking        toggle expanded thinking traces (or ctrl+t)
   /copy            copy last assistant response (or ctrl+y)
   /editor          compose prompt in $EDITOR (or ctrl+g)
@@ -2406,7 +2462,8 @@ so agy's own commands work: /plan /goal /compact /swarm /usage …
 keys & mouse
   enter send/queue · shift+enter / alt+enter / ctrl+j / \+enter newline · esc stop/clear
   tab walk tool/thinking rows · enter expand · ctrl+o toggle all · ctrl+t thinking
-  ctrl+y / cmd+c copy selection or last answer · cmd+x / ctrl+x cut · cmd+v paste · cmd+a select all
+  ctrl+y / cmd+c copy selection or last answer · cmd+x / ctrl+x cut · ctrl+v / cmd+v paste image or text · cmd+a select all
+  drag & drop image files into the terminal to attach them · backspace on empty input removes last image
   ctrl+g open $EDITOR · ↑↓ history / multiline / scroll · pgup/pgdn · mouse wheel
   mouse drag in chat selects & auto-copies · double-click word · triple-click line · right-click copy/paste
   mouse click/drag in input box places cursor & selects text · click tool/thinking row to expand`

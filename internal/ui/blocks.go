@@ -38,6 +38,7 @@ type block struct {
 
 	// text & thought blocks
 	text      string
+	images    []string // attached image badges for bkUser
 	streaming bool
 	expanded  bool
 
@@ -395,7 +396,7 @@ func (b *block) renderUser(width int) []string {
 	inner := max(bodyW-padX*2, 6)
 
 	lines := wrapText(b.text, inner)
-	if len(lines) == 0 {
+	if len(lines) == 0 && len(b.images) == 0 {
 		lines = []string{""}
 	}
 
@@ -409,11 +410,22 @@ func (b *block) renderUser(width int) []string {
 		return leftMargin + rail + stUserText.Render(content+strings.Repeat(" ", fill))
 	}
 
-	out := make([]string, 0, len(lines)+2)
+	out := make([]string, 0, len(lines)+len(b.images)+3)
 	if width >= 44 {
 		out = append(out, makeRow(""))
 	}
+	if len(b.images) > 0 {
+		badge := "🖼 " + strings.Join(b.images, "  ·  ")
+		for _, bl := range wrapText(badge, inner) {
+			content := padStr + bl
+			fill := max(0, bodyW-ansi.StringWidth(content))
+			out = append(out, leftMargin+rail+stPanelCyan.Background(colRaised).Render(content+strings.Repeat(" ", fill)))
+		}
+	}
 	for _, l := range lines {
+		if l == "" && len(lines) == 1 && len(b.images) > 0 {
+			continue
+		}
 		out = append(out, makeRow(l))
 	}
 	if width >= 44 {

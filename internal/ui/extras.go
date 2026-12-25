@@ -318,7 +318,15 @@ func (m *model) queueStripView(outerPad, cardW int) []string {
 	rail := stPurple.Render("┃")
 	bodyW := max(cardW-1, 10)
 
-	first := strings.ReplaceAll(strings.TrimSpace(m.queue[0]), "\n", " ")
+	first := strings.ReplaceAll(strings.TrimSpace(m.queue[0].text), "\n", " ")
+	if n := len(m.queue[0].images); n > 0 {
+		imgTag := fmt.Sprintf("[🖼 %d]", n)
+		if first == "" {
+			first = imgTag
+		} else {
+			first = imgTag + " " + first
+		}
+	}
 	tag := fmt.Sprintf(" ↳ Queued (%d): ", len(m.queue))
 	hint := ""
 	if bodyW >= 54 {

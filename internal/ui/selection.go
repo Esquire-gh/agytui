@@ -317,6 +317,9 @@ func (m *model) composerPrefixRows() int {
 	if qs := m.queueStripView(outerPad, cardW); len(qs) > 0 {
 		rows += len(qs)
 	}
+	if as := m.attachmentStripView(outerPad, cardW); len(as) > 0 {
+		rows += len(as)
+	}
 	rows++ // top subtle spacing inside composer card
 	return rows
 }
