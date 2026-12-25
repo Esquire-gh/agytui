@@ -37,6 +37,9 @@ var (
 	colDiffDel   = lipgloss.Color("#EF5350")
 	colDiffDelBg = lipgloss.Color("#2D1B1B")
 	colDiffCtx   = lipgloss.Color("#7791A6")
+
+	colSelBg = lipgloss.Color("#234E70") // Night Owl text selection highlight
+	colSelFg = lipgloss.Color("#FFFFFF") // crisp white text on selection
 )
 
 const (
@@ -110,7 +113,9 @@ var (
 	stActivityLit  = lipgloss.NewStyle().Foreground(colText).Bold(true)
 	stPurpleLit    = lipgloss.NewStyle().Foreground(lipgloss.Color("#E2B8FF")).Bold(true)
 
-	stFocus = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
+	stFocus     = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
+	stSelection = lipgloss.NewStyle().Foreground(colSelFg).Background(colSelBg)
+	stToast     = lipgloss.NewStyle().Foreground(colGreen).Bold(true)
 
 	// Dialogs: OpenCode DialogSelect surface (#0b253a panel, subtle border,
 	// full-width #82aaff selected bar with dark ink).

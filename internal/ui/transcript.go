@@ -126,6 +126,17 @@ func (m *model) build(width int) built {
 		first = false
 	}
 
+	// Indent all non-question sections (thoughts, tools, answers, plans, receipts,
+	// and inline activity) by 2 extra spaces so they sit cleanly inside the user
+	// prompt rail and create clear visual hierarchy between questions and replies.
+	replyPad := "  "
+	replyShift := 2
+	if m.width > 0 && m.width < 40 {
+		replyPad = ""
+		replyShift = 0
+	}
+	replyW := max(width-replyShift, 16)
+
 	for _, r := range m.rows() {
 		b := r.blocks[0]
 		switch {
@@ -141,7 +152,7 @@ func (m *model) build(width int) built {
 				continue
 			}
 			addGap()
-			appendLines(r.key, b.renderText(width))
+			appendLines(r.key, padLines(b.renderText(replyW), replyPad))
 
 		case r.group:
 			addGap()
@@ -149,16 +160,16 @@ func (m *model) build(width int) built {
 				out.focus = append(out.focus, r.key)
 			}
 			expanded := m.groups[r.key]
-			lines := []string{m.gutter(r.key) + m.groupHead(r, width-2)}
+			lines := []string{replyPad + m.gutter(r.key) + m.groupHead(r, max(replyW-2, 12))}
 			if expanded {
 				for _, child := range r.blocks {
 					key := m.childKey(child)
 					out.focus = append(out.focus, key)
-					cl := withGutter(m.collapsedRowLines(child, width-4, m.editing(key)), m.gutter(key)+"  ")
+					cl := withGutter(m.collapsedRowLines(child, max(replyW-4, 12), m.editing(key)), replyPad+m.gutter(key)+"  ")
 					lines = append(lines, cl...)
 				}
-			} else if preview := groupActivePreview(r.blocks, width-4); len(preview) > 0 {
-				lines = append(lines, preview...)
+			} else if preview := groupActivePreview(r.blocks, max(replyW-4, 12)); len(preview) > 0 {
+				lines = append(lines, padLines(preview, replyPad)...)
 			}
 			appendLines(r.key, lines)
 
@@ -167,36 +178,36 @@ func (m *model) build(width int) built {
 			if b.hasBody() {
 				out.focus = append(out.focus, r.key)
 			}
-			appendLines(r.key, withGutter(b.renderTool(width-2, b.expanded, m.editing(r.key)), m.gutter(r.key)))
+			appendLines(r.key, withGutter(b.renderTool(max(replyW-2, 12), b.expanded, m.editing(r.key)), replyPad+m.gutter(r.key)))
 
 		case b.kind == bkThought:
-			rendered := b.renderThought(width-2, m.blockExpanded(b), m.editing(r.key))
+			rendered := b.renderThought(max(replyW-2, 12), m.blockExpanded(b), m.editing(r.key))
 			if len(rendered) == 0 {
 				continue
 			}
 			addGap()
 			out.focus = append(out.focus, r.key)
-			appendLines(r.key, withGutter(rendered, m.gutter(r.key)))
+			appendLines(r.key, withGutter(rendered, replyPad+m.gutter(r.key)))
 
 		case b.kind == bkPlan:
-			rendered := b.renderPlan(width - 2)
+			rendered := b.renderPlan(max(replyW-2, 12))
 			if len(rendered) == 0 {
 				continue
 			}
 			addGap()
-			appendLines(r.key, indentLines(rendered))
+			appendLines(r.key, padLines(indentLines(rendered), replyPad))
 
 		case b.kind == bkTurn:
 			addGap()
-			appendLines(r.key, indentLines(b.renderTurn(width-2)))
+			appendLines(r.key, padLines(indentLines(b.renderTurn(max(replyW-2, 12))), replyPad))
 
 		case b.kind == bkError:
 			addGap()
-			appendLines(r.key, indentLines(b.renderError(width-2)))
+			appendLines(r.key, padLines(indentLines(b.renderError(max(replyW-2, 12))), replyPad))
 
 		default:
 			addGap()
-			appendLines(r.key, indentLines(b.renderNotice(width-2)))
+			appendLines(r.key, padLines(indentLines(b.renderNotice(max(replyW-2, 12))), replyPad))
 		}
 	}
 
@@ -207,7 +218,7 @@ func (m *model) build(width int) built {
 			out.lines = append(out.lines, "")
 			out.keys = append(out.keys, "")
 		}
-		appendLines("", []string{"  " + m.activityLine(max(width-2, 16))})
+		appendLines("", []string{replyPad + "  " + m.activityLine(max(replyW-2, 16))})
 	}
 
 	return out
@@ -502,13 +513,20 @@ func toolCategory(b *block) string {
 }
 
 func indentLines(lines []string) []string {
+	return padLines(lines, "  ")
+}
+
+func padLines(lines []string, prefix string) []string {
+	if prefix == "" {
+		return lines
+	}
 	out := make([]string, len(lines))
 	for i, l := range lines {
 		if l == "" {
 			out[i] = ""
 			continue
 		}
-		out[i] = "  " + l
+		out[i] = prefix + l
 	}
 	return out
 }

@@ -464,18 +464,9 @@ func (m *model) copyLastResponse() tea.Cmd {
 		}
 	}
 	if text == "" {
-		m.notice("no assistant response to copy yet")
-		return nil
+		return m.showToast("no assistant response to copy yet")
 	}
-	copied := copyToClipboard(text)
-	n := len([]rune(text))
-	if copied {
-		m.notice(fmt.Sprintf("copied last response (%d chars)", n))
-	} else {
-		m.notice(fmt.Sprintf("sent last response to terminal clipboard (%d chars)", n))
-	}
-	// Also emit OSC 52 via stderr/tty when possible is handled inside copyToClipboard.
-	return nil
+	return m.copyWithToast(text, "copied")
 }
 
 func copyToClipboard(text string) bool {

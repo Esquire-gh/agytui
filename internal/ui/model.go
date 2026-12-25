@@ -68,11 +68,20 @@ type model struct {
 	focusKey  string
 	focusKeys []string
 
-	// screen mapping for clicks
-	screenKeys []string
-	bodyTop    int
-	lineCount  int
-	overlayTop int
+	// screen mapping & text selection (transcript + composer)
+	screenKeys    []string
+	lastLines     []string
+	bodyTop       int
+	lineCount     int
+	overlayTop    int
+	sel           transcriptSelection
+	inputDragging bool
+	inClickAt     time.Time
+	inClickX      int
+	inClickY      int
+	inClicks      int
+	toast         string
+	toastSeq      int
 
 	input    textarea.Model
 	prompt   []string
@@ -200,6 +209,7 @@ func New(c *acp.Client, ev chan Event, sess acp.SessionResult, cwd string, opts 
 	st.Focused.Placeholder = lipgloss.NewStyle().Foreground(colFaint).Background(colPanel)
 	st.Focused.Text = lipgloss.NewStyle().Foreground(colText).Background(colPanel)
 	st.Focused.EndOfBuffer = lipgloss.NewStyle().Foreground(colPanel).Background(colPanel)
+	st.Focused.Selection = stSelection
 	st.Blurred = st.Focused
 	st.Cursor.Color = colAccent
 	ta.SetStyles(st)
@@ -938,6 +948,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.finishAttach()
 		return m, nil
 
+	case toastClearMsg:
+		if msg.seq == m.toastSeq {
+			m.toast = ""
+		}
+		return m, nil
+
 	case tea.PasteMsg:
 		if len(m.perms) > 0 {
 			return m, nil
@@ -959,6 +975,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.focusMode {
 			m.focusMode = false
 			m.focusKey = ""
+		}
+		m.sel.clear()
+		if m.input.HasSelection() {
+			m.input.DeleteSelection()
 		}
 		// Normalize CRLF / CR so bracketed pastes always produce real newlines.
 		normalized := strings.ReplaceAll(msg.Content, "\r\n", "\n")
@@ -1002,10 +1022,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseClickMsg:
-		if msg.Button == tea.MouseLeft {
-			return m, m.handleClick(msg.Y)
-		}
-		return m, nil
+		return m, m.handleMouseClick(msg)
+
+	case tea.MouseMotionMsg:
+		return m, m.handleMouseMotion(msg)
+
+	case tea.MouseReleaseMsg:
+		return m, m.handleMouseRelease(msg)
 
 	default:
 		// Forward non-key messages (e.g. cursor.BlinkMsg) to the textarea so the
@@ -1095,8 +1118,50 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch k {
 	case "ctrl+c":
+		if m.input.HasSelection() {
+			return m, m.copyWithToast(m.input.SelectedText(), "copied")
+		}
+		if m.sel.hasRange() {
+			if txt := m.sel.extract(m.lastLines); txt != "" {
+				return m, m.copyWithToast(txt, "copied")
+			}
+		}
 		return m, tea.Quit
+	case "super+c", "cmd+c":
+		if m.input.HasSelection() {
+			return m, m.copyWithToast(m.input.SelectedText(), "copied")
+		}
+		if m.sel.hasRange() {
+			if txt := m.sel.extract(m.lastLines); txt != "" {
+				return m, m.copyWithToast(txt, "copied")
+			}
+		}
+		return m, m.copyLastResponse()
+	case "super+x", "cmd+x", "ctrl+x":
+		if m.input.HasSelection() {
+			txt := m.input.SelectedText()
+			m.input.DeleteSelection()
+			m.updateCompletions()
+			return m, m.copyWithToast(txt, "cut")
+		}
+		if k != "ctrl+x" {
+			return m, nil
+		}
+	case "super+v", "cmd+v":
+		return m, m.pasteFromClipboard()
+	case "super+a", "cmd+a":
+		m.sel.clear()
+		m.input.SelectAll()
+		return m, nil
 	case "esc":
+		if m.sel.hasRange() {
+			m.sel.clear()
+			return m, nil
+		}
+		if m.input.HasSelection() {
+			m.input.ClearSelection()
+			return m, nil
+		}
 		if len(m.mentions) > 0 {
 			m.mentions = nil
 			m.msel = 0
@@ -1275,16 +1340,26 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "ctrl+y":
+		if m.input.HasSelection() {
+			return m, m.copyWithToast(m.input.SelectedText(), "copied")
+		}
+		if m.sel.hasRange() {
+			if txt := m.sel.extract(m.lastLines); txt != "" {
+				return m, m.copyWithToast(txt, "copied")
+			}
+		}
 		return m, m.copyLastResponse()
 	case "ctrl+g":
 		return m, m.openExternalEditor()
 	case "ctrl+l":
 		m.blocks = nil
 		m.groups = map[string]bool{}
+		m.sel.clear()
 		m.follow = true
 		return m, nil
 	}
 
+	m.sel.clear()
 	m.histIdx = -1
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
@@ -2019,6 +2094,10 @@ func (m *model) footerView() string {
 		hints = []string{"↑↓ move · enter open · ^f fork · ^n new · tab folders · esc close", "enter open · ^f fork · esc"}
 	case len(m.mentions) > 0:
 		hints = []string{"↑↓ select file · enter/tab insert · esc dismiss", "enter insert · esc"}
+	case m.input.HasSelection():
+		hints = []string{"^c/^y copy · ^x cut · del clear · esc deselect", "^c copy · esc deselect"}
+	case m.sel.hasRange():
+		hints = []string{"^c/^y copy · esc clear selection", "^c copy · esc"}
 	case m.attaching != "":
 		hints = []string{"opening session…", "opening…"}
 	case m.busy:
@@ -2028,7 +2107,10 @@ func (m *model) footerView() string {
 	}
 
 	var leftRaw, leftStyled string
-	if !m.follow && m.lineCount > m.bodyHeight() {
+	if m.toast != "" {
+		leftRaw = m.toast
+		leftStyled = stToast.Render(m.toast)
+	} else if !m.follow && m.lineCount > m.bodyHeight() {
 		leftRaw = "↑ scrolled · pgdn to bottom"
 		leftStyled = stAccent.Render("↑ scrolled") + stFaint.Render(" · pgdn to bottom")
 	} else {
@@ -2055,7 +2137,7 @@ func (m *model) footerView() string {
 	}
 
 	hintStyled := stFaint.Render(hint)
-	if m.focusMode || m.pick.open || m.optPick.open || len(m.mentions) > 0 {
+	if m.focusMode || m.pick.open || m.optPick.open || len(m.mentions) > 0 || m.input.HasSelection() || m.sel.hasRange() {
 		hintStyled = stAccent.Render(hint)
 	}
 	if m.attaching != "" {
@@ -2191,6 +2273,7 @@ func (m *model) bodyLines() string {
 	if len(lines) == 0 {
 		lines = m.splash(m.contentWidth(), bh)
 	}
+	m.lastLines = lines
 	m.lineCount = len(lines)
 
 	maxScroll := len(lines) - bh
@@ -2212,8 +2295,12 @@ func (m *model) bodyLines() string {
 		end = len(lines)
 	}
 	shown := make([]string, 0, bh)
-	for _, l := range lines[start:end] {
-		shown = append(shown, paintCanvas(l, m.width))
+	for i, l := range lines[start:end] {
+		painted := paintCanvas(l, m.width)
+		if m.sel.hasRange() {
+			painted = m.sel.highlightLine(start+i, painted, m.width)
+		}
+		shown = append(shown, painted)
 	}
 
 	// record the row under each visible line so a click can find it
@@ -2316,8 +2403,10 @@ inline shortcuts
 anything else starting with / is sent to the agent,
 so agy's own commands work: /plan /goal /compact /swarm /usage …
 
-keys
+keys & mouse
   enter send/queue · shift+enter / alt+enter / ctrl+j / \+enter newline · esc stop/clear
   tab walk tool/thinking rows · enter expand · ctrl+o toggle all · ctrl+t thinking
-  ctrl+y copy last answer · ctrl+g open $EDITOR · ↑↓ history / multiline / scroll
-  pgup/pgdn · mouse wheel scroll · click a tool/thinking row to expand`
+  ctrl+y / cmd+c copy selection or last answer · cmd+x / ctrl+x cut · cmd+v paste · cmd+a select all
+  ctrl+g open $EDITOR · ↑↓ history / multiline / scroll · pgup/pgdn · mouse wheel
+  mouse drag in chat selects & auto-copies · double-click word · triple-click line · right-click copy/paste
+  mouse click/drag in input box places cursor & selects text · click tool/thinking row to expand`
