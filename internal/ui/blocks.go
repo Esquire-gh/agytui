@@ -755,7 +755,46 @@ func (b *block) renderPlan(width int) []string {
 }
 
 func (b *block) renderNotice(width int) []string {
-	return prefixLines(wrapText(b.text, max(width-2, 8)), stFaint.Render("· "), stFaint.Render("  "))
+	text := strings.TrimSpace(b.text)
+	if text == "" {
+		return nil
+	}
+	// Multi-line notices (/help, /context, etc.) render inside a subtle Night Owl
+	// system panel so they are clearly distinct from assistant markdown prose.
+	if strings.Contains(text, "\n") {
+		boxW := max(width-2, 16)
+		innerW := max(boxW-3, 10)
+		bar := stFaint.Render("│")
+		wrapped := wrapText(b.text, innerW)
+		out := make([]string, 0, len(wrapped)+2)
+		out = append(out, bar+paintPanel("", boxW))
+		for _, l := range wrapped {
+			out = append(out, bar+paintPanel("  "+stPanelDim.Render(l), boxW))
+		}
+		out = append(out, bar+paintPanel("", boxW))
+		return out
+	}
+
+	// Single-line system notices (resumed session, config changes, etc.) render as
+	// a subtle italic hairline divider so they never blend into assistant replies.
+	maxTextW := max(width-10, 12)
+	if ansi.StringWidth(text) <= maxTextW {
+		lead := stRule.Render("──") + "  "
+		body := stNoticeText.Render(text)
+		used := 4 + ansi.StringWidth(text)
+		trailN := width - used - 2
+		if trailN > 2 {
+			return []string{lead + body + "  " + stRule.Render(strings.Repeat("─", trailN))}
+		}
+		return []string{lead + body}
+	}
+
+	wrapped := wrapText(text, max(width-2, 8))
+	out := make([]string, 0, len(wrapped))
+	for _, l := range wrapped {
+		out = append(out, stRule.Render("│ ")+stNoticeText.Render(l))
+	}
+	return out
 }
 
 func (b *block) renderError(width int) []string {

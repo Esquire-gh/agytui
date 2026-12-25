@@ -115,9 +115,10 @@ type model struct {
 	showThinking bool
 
 	// sessions & option dialogs
-	pick    picker
-	optPick optionPicker
-	scache  sessionCache
+	pick     picker
+	optPick  optionPicker
+	cfgModal configModal
+	scache   sessionCache
 
 	// attaching captures the history the agent replays during session/load
 	attaching  string
@@ -449,6 +450,8 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 		return true, m.copyLastResponse()
 	case "/image", "/attach":
 		return true, m.attachImageCommand(arg)
+	case "/config", "/settings":
+		return true, m.handleConfigCommand(arg)
 	case "/editor":
 		return true, m.openExternalEditor()
 	case "/context":
@@ -746,7 +749,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"resume", "new", "fork", "model", "mode", "effort", "image", "thinking", "copy", "editor", "context", "clear", "help", "quit"} {
+	for _, n := range []string{"resume", "new", "fork", "config", "model", "mode", "effort", "image", "thinking", "copy", "editor", "context", "clear", "help", "exit", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -761,7 +764,7 @@ func (m *model) allCommands() []string {
 
 func isBuiltInSlash(cmd string) bool {
 	switch strings.ToLower(strings.TrimSpace(cmd)) {
-	case "/sessions", "/resume", "/new", "/fork", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
+	case "/sessions", "/resume", "/new", "/fork", "/config", "/settings", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
 		return true
 	}
 	return false
@@ -775,6 +778,8 @@ func (m *model) commandDesc(cmd string) string {
 		return "start a fresh session"
 	case "/fork":
 		return "branch this session"
+	case "/config", "/settings":
+		return "configure all ACP options & preferences"
 	case "/model":
 		return "switch model"
 	case "/mode":
@@ -795,7 +800,7 @@ func (m *model) commandDesc(cmd string) string {
 		return "clear transcript"
 	case "/help":
 		return "show commands and keys"
-	case "/quit":
+	case "/exit", "/quit":
 		return "exit agytui"
 	}
 	name := strings.TrimPrefix(cmd, "/")
@@ -947,6 +952,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if name == "" {
 			name = msg.value
 		}
+		if m.cfgModal.open {
+			return m, m.showToast(fmt.Sprintf("✓ %s → %s", optionCmd(msg.id), name))
+		}
 		m.notice(fmt.Sprintf("%s → %s", optionCmd(msg.id), name))
 		return m, nil
 
@@ -1012,7 +1020,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
-		if len(m.perms) > 0 {
+		if len(m.perms) > 0 || m.cfgModal.open {
 			return m, nil
 		}
 		if m.optPick.open {
@@ -1054,6 +1062,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 
 	case tea.MouseWheelMsg:
+		if m.cfgModal.open {
+			if msg.Button == tea.MouseWheelUp {
+				m.cfgModalMove(-1)
+			} else {
+				m.cfgModalMove(1)
+			}
+			return m, nil
+		}
 		if m.optPick.open {
 			if msg.Button == tea.MouseWheelUp {
 				m.optPickWheel(-1)
@@ -1106,6 +1122,12 @@ func (m *model) handleClick(y int) tea.Cmd {
 	if len(m.perms) > 0 {
 		return nil
 	}
+	if m.cfgModal.open {
+		if !m.cfgModalClick(y) {
+			return nil
+		}
+		return m.cfgModalActivate()
+	}
 	if m.optPick.open {
 		if !m.optPickClick(y) {
 			return nil
@@ -1142,6 +1164,11 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handlePermKey(k)
 	}
 
+	// /config modal captures everything while open
+	if m.cfgModal.open {
+		return m.handleCfgModalKey(msg)
+	}
+
 	// the option picker (/model, /effort, /mode) captures everything while open
 	if m.optPick.open {
 		return m.handleOptPickKey(msg)
@@ -1161,7 +1188,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "down", "j":
 			m.moveFocus(1)
 			return m, nil
-		case "enter", " ":
+		case "enter", " ", "space":
 			m.toggle(m.focusKey)
 			return m, nil
 		case "esc", "q":
@@ -2184,6 +2211,8 @@ func (m *model) footerView() string {
 		hints = []string{"↑↓ move · enter expand · ctrl+o all · esc done", "↑↓ · enter · esc"}
 	case len(m.perms) > 0:
 		hints = []string{"1-9 choose · y allow · a always · n deny", "y allow · n deny"}
+	case m.cfgModal.open:
+		hints = []string{"↑↓ move · ←→/space cycle · enter pick · esc close", "←→ cycle · enter · esc"}
 	case m.optPick.open:
 		hints = []string{"↑↓ move · enter select · type to filter · esc close", "↑↓ · enter select · esc"}
 	case m.pick.open:
@@ -2233,7 +2262,7 @@ func (m *model) footerView() string {
 	}
 
 	hintStyled := stFaint.Render(hint)
-	if m.focusMode || m.pick.open || m.optPick.open || len(m.mentions) > 0 || m.input.HasSelection() || m.sel.hasRange() {
+	if m.focusMode || m.pick.open || m.optPick.open || m.cfgModal.open || len(m.mentions) > 0 || m.input.HasSelection() || m.sel.hasRange() {
 		hintStyled = stAccent.Render(hint)
 	}
 	if m.attaching != "" {
@@ -2330,6 +2359,8 @@ func (m *model) View() tea.View {
 		modal = m.permView()
 	case m.optPick.open:
 		modal = m.optPickView()
+	case m.cfgModal.open:
+		modal = m.cfgModalView()
 	case m.pick.open:
 		modal = m.pickerView()
 	}
@@ -2339,6 +2370,9 @@ func (m *model) View() tea.View {
 			if m.optPick.open {
 				// Header (2) + overlayTop + box border/pad (2) + dialog header/search/rule (3)
 				m.optPick.listTop = m.bodyTop + m.overlayTop + 5
+			} else if m.cfgModal.open {
+				// Header (2) + overlayTop + box border/pad (2) + dialog header/subtitle/rule (3)
+				m.cfgModal.listTop = m.bodyTop + m.overlayTop + 5
 			} else if m.pick.open {
 				// Header (2) + overlayTop + box border/pad (2) + dialog header/scope/search/rule (4)
 				m.pick.listTop = m.bodyTop + m.overlayTop + 6
@@ -2482,6 +2516,7 @@ func shortID(id string) string {
 const helpText = `built-in commands
   /resume [id]     list or open a past session
   /fork [id]       branch a session into a new one
+  /config          configure all ACP options & display settings
   /model [name]    switch model
   /mode [name]     default · accept-edits · auto · plan
   /effort [level]  low · medium · high · xhigh
@@ -2493,7 +2528,7 @@ const helpText = `built-in commands
   /new             start a fresh session
   /clear           clear the screen
   /help            this list
-  /quit            exit
+  /exit, /quit     exit agytui
 
 inline shortcuts
   @file            fuzzy-pick a workspace file into your prompt

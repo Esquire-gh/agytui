@@ -14,9 +14,10 @@ import (
 // options like /model, /effort, and /mode with arrow keys, live filtering,
 // mouse scroll/click, and Enter to apply.
 type optionPicker struct {
-	open    bool
-	id      string // ACP config option ID ("model", "thought_level", "mode")
-	title   string
+	open           bool
+	returnToConfig bool
+	id             string // ACP config option ID ("model", "thought_level", "mode")
+	title          string
 	current string
 	all     []acp.ConfigChoice
 	shown   []acp.ConfigChoice
@@ -165,7 +166,12 @@ func (m *model) optPickClick(y int) bool {
 func (m *model) optPickApplySelected() tea.Cmd {
 	c := m.optPickSel()
 	id := m.optPick.id
+	retCfg := m.optPick.returnToConfig
 	m.optPick.open = false
+	m.optPick.returnToConfig = false
+	if retCfg {
+		m.cfgModal.open = true
+	}
 	if c == nil {
 		return nil
 	}
@@ -179,10 +185,15 @@ func (m *model) handleOptPickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 	switch k {
 	case "esc":
+		retCfg := m.optPick.returnToConfig
 		m.optPick.open = false
+		m.optPick.returnToConfig = false
+		if retCfg {
+			m.cfgModal.open = true
+		}
 		return m, nil
 	case "ctrl+c":
-		return m, tea.Quit
+		return m, m.quitCmd()
 	case "up", "ctrl+p":
 		m.optPickMove(-1)
 		return m, nil

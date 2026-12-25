@@ -433,7 +433,7 @@ func (m *model) handleMouseClick(msg tea.MouseClickMsg) tea.Cmd {
 	now := time.Now()
 
 	// Modals own left-clicks when open.
-	if len(m.perms) > 0 || m.optPick.open || m.pick.open {
+	if len(m.perms) > 0 || m.cfgModal.open || m.optPick.open || m.pick.open {
 		if msg.Button == tea.MouseLeft {
 			return m.handleClick(msg.Y)
 		}

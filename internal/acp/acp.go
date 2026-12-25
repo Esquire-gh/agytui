@@ -299,7 +299,9 @@ type ConfigChoice struct {
 type ConfigOption struct {
 	ID           string         `json:"id"`
 	Name         string         `json:"name"`
-	Category     string         `json:"category"`
+	Category     string         `json:"category,omitempty"`
+	Type         string         `json:"type,omitempty"`
+	Description  string         `json:"description,omitempty"`
 	CurrentValue string         `json:"currentValue"`
 	Options      []ConfigChoice `json:"options"`
 }
