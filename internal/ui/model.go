@@ -136,6 +136,10 @@ type model struct {
 	cancelling bool
 	turnStart  time.Time
 
+	// background subagents & shells (from Antigravity session logs + local shells)
+	bgTasks  []bgTask
+	subRoles []string
+
 	// terminal integration (OSC 7501 program status + OSC 7577 program resume)
 	lastTermStatus termStatus
 	osc7577Token   string
@@ -282,7 +286,10 @@ func (m *model) cfgName(id string) string {
 }
 
 func (m *model) Init() tea.Cmd {
-	cmds := []tea.Cmd{textarea.Blink, waitEvent(m.ev)}
+	cmds := []tea.Cmd{textarea.Blink, waitEvent(m.ev), bgPollTick()}
+	if cmd := scanBackgroundCmd(m.sessionID, m.subRoles); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	if cmd := m.reportStatus("idle", "", ""); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
@@ -402,11 +409,12 @@ func (m *model) submitPrompt(text string, images []imageAttachment) tea.Cmd {
 	c := m.c
 	start := m.turnStart
 	return tea.Batch(tick(), m.reportStatus("working", "", ""), func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		defer cancel()
+		// Do not impose an arbitrary timeout on session/prompt: multi-subagent
+		// coding sessions can legitimately run longer than 30 minutes and are
+		// cancelled explicitly via session/cancel or client shutdown.
 		debugf("prompt start sid=%s images=%d", sid, len(images))
 		var res acp.PromptResult
-		err := c.Call(ctx, "session/prompt", map[string]any{
+		err := c.Call(context.Background(), "session/prompt", map[string]any{
 			"sessionId": sid,
 			"prompt":    promptBlocks,
 		}, &res)
@@ -457,6 +465,9 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 	case "/context":
 		m.notice(m.contextSummary())
 		return true, nil
+	case "/tasks", "/subagents", "/bg":
+		m.notice(m.tasksSummary())
+		return true, scanBackgroundCmd(m.sessionID, m.subRoles)
 	}
 
 	if m.busy {
@@ -749,7 +760,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"resume", "new", "fork", "config", "model", "mode", "effort", "image", "thinking", "copy", "editor", "context", "clear", "help", "exit", "quit"} {
+	for _, n := range []string{"resume", "new", "fork", "config", "tasks", "model", "mode", "effort", "image", "thinking", "copy", "editor", "context", "clear", "help", "exit", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -764,7 +775,7 @@ func (m *model) allCommands() []string {
 
 func isBuiltInSlash(cmd string) bool {
 	switch strings.ToLower(strings.TrimSpace(cmd)) {
-	case "/sessions", "/resume", "/new", "/fork", "/config", "/settings", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
+	case "/sessions", "/resume", "/new", "/fork", "/config", "/settings", "/tasks", "/subagents", "/bg", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
 		return true
 	}
 	return false
@@ -780,6 +791,8 @@ func (m *model) commandDesc(cmd string) string {
 		return "branch this session"
 	case "/config", "/settings":
 		return "configure all ACP options & preferences"
+	case "/tasks", "/subagents", "/bg":
+		return "show running subagents & background shells"
 	case "/model":
 		return "switch model"
 	case "/mode":
@@ -844,10 +857,37 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if m.busy || m.attaching != "" || m.pick.loading || m.hasActiveShell() {
+		if m.busy || m.attaching != "" || m.pick.loading || m.hasActiveShell() || m.hasActiveBackground() {
 			return m, tick()
 		}
 		return m, nil
+
+	case bgPollTickMsg:
+		return m, tea.Batch(bgPollTick(), scanBackgroundCmd(m.sessionID, m.subRoles))
+
+	case bgScanMsg:
+		if msg.sessionID != m.sessionID {
+			return m, nil
+		}
+		wasActive := m.hasActiveBackground()
+		m.bgTasks = msg.tasks
+		nowActive := m.hasActiveBackground()
+		var cmds []tea.Cmd
+		if nowActive && !wasActive && !m.busy && m.attaching == "" {
+			cmds = append(cmds, tick())
+		}
+		if nowActive != wasActive {
+			if nowActive {
+				if cmd := m.reportStatus("working", "", ""); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			} else if !m.busy && len(m.perms) == 0 {
+				if cmd := m.reportStatus("done", "", m.lastAssistantPreview()); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+			}
+		}
+		return m, tea.Batch(cmds...)
 
 	case Event:
 		cmds := m.handleEvent(msg)
@@ -907,6 +947,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if cmd := m.reportStatus("error", "", msg.err.Error()); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
+		case m.hasActiveBackground():
+			// Parent yielded while subagents or background shells are still running.
+			if cmd := m.reportStatus("working", "", ""); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		case cancelled:
 			if cmd := m.reportStatus("idle", "", ""); cmd != nil {
 				cmds = append(cmds, cmd)
@@ -915,6 +960,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if cmd := m.reportStatus("done", "", m.lastAssistantPreview()); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
+		}
+		if cmd := scanBackgroundCmd(m.sessionID, m.subRoles); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
 		if cmd := m.prefetchSessions("cwd"); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -983,6 +1031,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.turnUsage = nil
 		m.queue = nil
 		m.attachments = nil
+		m.bgTasks = nil
+		m.subRoles = nil
 		m.cancelling = false
 		m.notice("started a new session " + shortID(m.sessionID))
 		return m, tea.Batch(m.prefetchSessions("cwd"), m.reportStatus("idle", "", ""), m.reportResumeCmd())
@@ -1011,7 +1061,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.finishAttach()
-		return m, tea.Batch(m.reportStatus("idle", "", ""), m.reportResumeCmd())
+		return m, tea.Batch(m.reportStatus("idle", "", ""), m.reportResumeCmd(), scanBackgroundCmd(m.sessionID, m.subRoles))
 
 	case toastClearMsg:
 		if msg.seq == m.toastSeq {
@@ -1606,6 +1656,13 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 	}
+	if u.SessionUpdate == "tool_call" || u.SessionUpdate == "tool_call_update" {
+		if strings.EqualFold(u.Name, "invoke_subagent") || strings.EqualFold(u.Name, "run_command") || strings.EqualFold(u.Name, "manage_task") || strings.EqualFold(u.Name, "manage_subagents") {
+			if cmd := scanBackgroundCmd(m.sessionID, m.subRoles); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+	}
 	return cmds
 }
 
@@ -1639,6 +1696,19 @@ func (m *model) applyUpdate(u acp.Update) {
 		}
 		if u.Name != "" {
 			b.toolName = u.Name
+		}
+		if strings.EqualFold(u.Name, "invoke_subagent") {
+			inMap := u.InputMap()
+			role := strVal(inMap["Role"])
+			if role == "" {
+				role = strVal(inMap["TypeName"])
+			}
+			if role != "" {
+				m.subRoles = append(m.subRoles, role)
+				if b.title == "" || b.title == "Run invoke_subagent" {
+					b.title = "Subagent: " + role
+				}
+			}
 		}
 		if u.Kind != "" {
 			b.toolKind = u.Kind
@@ -2077,6 +2147,11 @@ func (m *model) composerView() string {
 		rows = append(rows, planStrip...)
 	}
 
+	// Pinned live background subagents & shells strip when any are running.
+	if bgStrip := m.bgStripView(outerPad, cardW); len(bgStrip) > 0 {
+		rows = append(rows, bgStrip...)
+	}
+
 	// Queued follow-up prompt strip while the agent is working.
 	if qStrip := m.queueStripView(outerPad, cardW); len(qStrip) > 0 {
 		rows = append(rows, qStrip...)
@@ -2389,7 +2464,7 @@ func (m *model) View() tea.View {
 	if m.title != "" {
 		winTitle = truncateTo(m.title, 60)
 	}
-	if m.busy {
+	if m.busy || m.hasActiveBackground() {
 		winTitle = "● " + winTitle
 	}
 	v.WindowTitle = winTitle
@@ -2517,6 +2592,7 @@ const helpText = `built-in commands
   /resume [id]     list or open a past session
   /fork [id]       branch a session into a new one
   /config          configure all ACP options & display settings
+  /tasks           show running subagents & background shells
   /model [name]    switch model
   /mode [name]     default · accept-edits · auto · plan
   /effort [level]  low · medium · high · xhigh

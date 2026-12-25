@@ -508,6 +508,8 @@ func (m *model) finishAttach() {
 	m.cancelling = false
 	m.queue = nil
 	m.attachments = nil
+	m.bgTasks = nil
+	m.subRoles = nil
 	for _, u := range m.replay {
 		m.applyUpdate(u)
 	}

@@ -181,7 +181,7 @@ func (m *model) reportCurrentStatus() tea.Cmd {
 	switch {
 	case len(m.perms) > 0:
 		return m.reportStatus("blocked", "permission", m.perms[0].ToolCall)
-	case m.busy:
+	case m.busy || m.hasActiveBackground():
 		return m.reportStatus("working", "", "")
 	case m.lastTermStatus.state == "done":
 		return m.reportStatus("done", "", m.lastTermStatus.msg)

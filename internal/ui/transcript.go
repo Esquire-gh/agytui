@@ -211,9 +211,10 @@ func (m *model) build(width int) built {
 		}
 	}
 
-	// Inline working / thinking indicator directly beneath the last visible item
-	// in the chat stream (user message, thought, tool step, or mid-response text).
-	if m.busy || m.attaching != "" {
+	// Inline working / thinking / background-task indicator directly beneath the
+	// last visible item in the chat stream (user message, thought, tool step, or
+	// mid-response text), including while waiting on background subagents/shells.
+	if m.busy || m.attaching != "" || m.hasActiveBackground() {
 		if len(out.lines) > 0 {
 			out.lines = append(out.lines, "")
 			out.keys = append(out.keys, "")
@@ -234,26 +235,32 @@ func (m *model) activePhase() (phase, detail string, purple bool) {
 		return "Interrupting", "", false
 	}
 	// Walk backwards from the newest block in the current turn.
-	for i := len(m.blocks) - 1; i >= 0; i-- {
-		b := m.blocks[i]
-		if b.kind == bkUser || b.kind == bkTurn {
-			break
+	if m.busy {
+		for i := len(m.blocks) - 1; i >= 0; i-- {
+			b := m.blocks[i]
+			if b.kind == bkUser || b.kind == bkTurn {
+				break
+			}
+			switch b.kind {
+			case bkTool:
+				if b.status == "in_progress" || b.status == "pending" {
+					verb := toolActiveVerb(b.toolKind)
+					return verb, b.displayTitle(), false
+				}
+			case bkThought:
+				if b.streaming {
+					return "Thinking", thoughtTitle(b.text), true
+				}
+			case bkText:
+				if b.streaming && strings.TrimSpace(b.text) != "" {
+					return "Responding", "", false
+				}
+			}
 		}
-		switch b.kind {
-		case bkTool:
-			if b.status == "in_progress" || b.status == "pending" {
-				verb := toolActiveVerb(b.toolKind)
-				return verb, b.displayTitle(), false
-			}
-		case bkThought:
-			if b.streaming {
-				return "Thinking", thoughtTitle(b.text), true
-			}
-		case bkText:
-			if b.streaming && strings.TrimSpace(b.text) != "" {
-				return "Responding", "", false
-			}
-		}
+	}
+	if active := m.activeBackground(); len(active) > 0 {
+		subs, _ := bgCounts(active)
+		return "Waiting on " + formatBgSummary(active), active[0].label, subs > 0
 	}
 	return "Thinking", "", true
 }
@@ -284,6 +291,8 @@ func (m *model) activityLine(width int) string {
 	var elapsed time.Duration
 	if !m.turnStart.IsZero() && m.busy {
 		elapsed = time.Since(m.turnStart)
+	} else if active := m.activeBackground(); len(active) > 0 && !active[0].started.IsZero() {
+		elapsed = time.Since(active[0].started)
 	}
 	return renderActivity(phase, detail, elapsed, m.turnUsage, purple, width)
 }

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // ---------- fs/read_text_file & fs/write_text_file ----------
@@ -79,9 +80,18 @@ type termExitStatus struct {
 	Signal   *string `json:"signal,omitempty"`
 }
 
+// TerminalInfo describes a running client-managed ACP terminal command.
+type TerminalInfo struct {
+	ID      string
+	Command string
+	Started time.Time
+}
+
 type managedTerm struct {
-	id  string
-	cmd *exec.Cmd
+	id      string
+	command string
+	started time.Time
+	cmd     *exec.Cmd
 
 	mu        sync.Mutex
 	buf       bytes.Buffer
@@ -131,6 +141,29 @@ func (tm *termManager) get(id string) *managedTerm {
 	return tm.terms[id]
 }
 
+// ActiveTerminals returns currently running client-managed terminal commands.
+func (c *Client) ActiveTerminals() []TerminalInfo {
+	if c == nil || c.terms == nil {
+		return nil
+	}
+	c.terms.mu.Lock()
+	defer c.terms.mu.Unlock()
+	var out []TerminalInfo
+	for _, t := range c.terms.terms {
+		t.mu.Lock()
+		running := t.exit == nil
+		t.mu.Unlock()
+		if running {
+			out = append(out, TerminalInfo{
+				ID:      t.id,
+				Command: t.command,
+				Started: t.started,
+			})
+		}
+	}
+	return out
+}
+
 func (tm *termManager) closeAll() {
 	tm.mu.Lock()
 	list := make([]*managedTerm, 0, len(tm.terms))
@@ -176,8 +209,14 @@ func (c *Client) handleTermCreate(id json.RawMessage, raw json.RawMessage) {
 	}
 
 	tid := fmt.Sprintf("term_%d", c.terms.next.Add(1))
+	cmdLabel := p.Command
+	if len(p.Args) > 0 {
+		cmdLabel += " " + strings.Join(p.Args, " ")
+	}
 	mt := &managedTerm{
 		id:        tid,
+		command:   cmdLabel,
+		started:   time.Now(),
 		cmd:       cmd,
 		byteLimit: limit,
 		done:      make(chan struct{}),

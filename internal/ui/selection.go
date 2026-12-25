@@ -314,6 +314,9 @@ func (m *model) composerPrefixRows() int {
 	if ps := m.planStripView(outerPad, cardW); len(ps) > 0 {
 		rows += len(ps)
 	}
+	if bs := m.bgStripView(outerPad, cardW); len(bs) > 0 {
+		rows += len(bs)
+	}
 	if qs := m.queueStripView(outerPad, cardW); len(qs) > 0 {
 		rows += len(qs)
 	}
