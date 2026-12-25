@@ -177,16 +177,20 @@ func main() {
 // mostRecentSession finds the newest session recorded for this folder.
 func mostRecentSession(ctx context.Context, c *acp.Client, cwd string) string {
 	var res acp.ListSessionsResult
-	if err := c.Call(ctx, "session/list", map[string]any{}, &res); err != nil {
+	if err := c.Call(ctx, "session/list", map[string]any{"cwd": cwd}, &res); err != nil {
 		fmt.Fprintf(os.Stderr, "agytui: could not list sessions: %v\n", err)
 		return ""
 	}
+	var best acp.SessionSummary
 	for _, s := range res.Sessions {
-		if s.Cwd == cwd {
-			return s.SessionID
+		if s.Cwd != cwd {
+			continue
+		}
+		if best.SessionID == "" || s.UpdatedAt.After(best.UpdatedAt) {
+			best = s
 		}
 	}
-	return ""
+	return best.SessionID
 }
 
 // drain empties the event channel without blocking. Updates caught here are

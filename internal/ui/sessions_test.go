@@ -242,6 +242,44 @@ func TestPreviewResumedTurn(t *testing.T) {
 	assertWidth(t, m.View().Content, m.width)
 }
 
+func TestSessionsCacheOpensInstantly(t *testing.T) {
+	m := newFakeModel()
+	now := time.Now()
+	cwdSessions := []acp.SessionSummary{
+		{SessionID: "old-1111", Cwd: m.cwd, Title: "Older", UpdatedAt: now.Add(-2 * time.Hour)},
+		{SessionID: "new-2222", Cwd: m.cwd, Title: "Newer", UpdatedAt: now.Add(-5 * time.Minute)},
+	}
+	m.applySessionsMsg(sessionsMsg{scope: "cwd", sessions: cwdSessions})
+
+	// Opening /sessions with warm cache renders immediately without spinner.
+	m.openSessions()
+	if !m.pick.open {
+		t.Fatal("picker did not open")
+	}
+	if m.pick.loading {
+		t.Fatal("picker showed loading spinner despite warm cache")
+	}
+	if len(m.pick.shown) != 2 || m.pick.shown[0].Title != "Newer" {
+		t.Fatalf("shown = %v, want newest session first", m.pick.shown)
+	}
+
+	// All-folders prefetch updates cache cleanly and Tab switches immediately.
+	allSessions := append(cwdSessions, acp.SessionSummary{
+		SessionID: "other-3333", Cwd: "/elsewhere", Title: "Other repo", UpdatedAt: now,
+	})
+	m.applySessionsMsg(sessionsMsg{scope: "all", sessions: allSessions})
+	m.handlePickKey(tea.KeyPressMsg{Code: tea.KeyTab})
+	if !m.pick.allCwds || len(m.pick.shown) != 3 || m.pick.shown[0].Title != "Other repo" {
+		t.Fatalf("after Tab: allCwds=%v shown=%v", m.pick.allCwds, m.pick.shown)
+	}
+
+	// Bracketed paste inside picker filters on a single line.
+	m.Update(tea.PasteMsg{Content: "Other\nrepo"})
+	if m.pick.filter != "Other repo" || len(m.pick.shown) != 1 {
+		t.Fatalf("after paste: filter=%q shown=%d", m.pick.filter, len(m.pick.shown))
+	}
+}
+
 func ptr[T any](v T) *T { return &v }
 
 var _ = strings.TrimSpace

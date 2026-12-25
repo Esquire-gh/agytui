@@ -135,7 +135,7 @@ func (m *model) build(width int) built {
 				for _, child := range r.blocks {
 					key := m.childKey(child)
 					out.focus = append(out.focus, key)
-					cl := withGutter(m.collapsedRowLines(child, width-4), m.gutter(key)+"  ")
+					cl := withGutter(m.collapsedRowLines(child, width-4, m.editing(key)), m.gutter(key)+"  ")
 					lines = append(lines, cl...)
 				}
 			}
@@ -187,12 +187,12 @@ func (m *model) childKey(b *block) string {
 }
 
 // collapsedRowLines renders one child of an expanded group.
-func (m *model) collapsedRowLines(b *block, width int) []string {
+func (m *model) collapsedRowLines(b *block, width int, focused bool) []string {
 	switch b.kind {
 	case bkTool:
-		return b.renderTool(width, b.expanded, false)
+		return b.renderTool(width, b.expanded, focused)
 	case bkThought:
-		return b.renderThought(width, b.expanded, false)
+		return b.renderThought(width, b.expanded, focused)
 	}
 	return nil
 }
@@ -215,9 +215,9 @@ func withGutter(lines []string, gutter string) []string {
 // happened, not a list of calls.
 func (m *model) groupHead(r row, width int) string {
 	expanded := m.groups[r.key]
-	marker := "+"
+	marker := "▸"
 	if expanded {
-		marker = "−"
+		marker = "▾"
 	}
 	label, active := groupLabel(r.blocks)
 	style := stDim
@@ -225,11 +225,15 @@ func (m *model) groupHead(r row, width int) string {
 		style = stText
 	}
 	if m.editing(r.key) {
-		style = stText
+		style = stBoldText
 	}
-	head := stDisclose.Render(marker) + " " + style.Render(label)
+	markStyle := stDisclose
 	if active {
-		head += stDisclose.Render("  " + spin())
+		markStyle = stAccent
+	}
+	head := markStyle.Render(marker) + " " + style.Render(label)
+	if active {
+		head += stAccent.Render("  " + spin())
 	}
 	return ansi.Truncate(head, width, "…")
 }

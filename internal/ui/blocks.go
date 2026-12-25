@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/glamour/v2"
+	glamouransi "charm.land/glamour/v2/ansi"
 	ansi "github.com/charmbracelet/x/ansi"
 )
 
@@ -84,6 +85,191 @@ var (
 	linkRe    = regexp.MustCompile(`\[([^\]]+)\]\(([^)\s]+)\)`)
 )
 
+func strPtr(s string) *string { return &s }
+func boolPtr(b bool) *bool    { return &b }
+func uintPtr(u uint) *uint    { return &u }
+
+// opencodeMarkdownStyle maps glamour elements directly to OpenCode's dark theme
+// tokens so markdown matches the surrounding TUI surfaces without harsh colours.
+func opencodeMarkdownStyle() glamouransi.StyleConfig {
+	return glamouransi.StyleConfig{
+		Document: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				BlockPrefix: "\n",
+				BlockSuffix: "\n",
+				Color:       strPtr("#eeeeee"),
+			},
+			Margin: uintPtr(2),
+		},
+		BlockQuote: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				Color:  strPtr("#e5c07b"),
+				Italic: boolPtr(true),
+			},
+			Indent:      uintPtr(1),
+			IndentToken: strPtr("│ "),
+		},
+		List: glamouransi.StyleList{
+			StyleBlock: glamouransi.StyleBlock{
+				StylePrimitive: glamouransi.StylePrimitive{
+					Color: strPtr("#eeeeee"),
+				},
+			},
+			LevelIndent: 2,
+		},
+		Heading: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				BlockSuffix: "\n",
+				Color:       strPtr("#fab283"),
+				Bold:        boolPtr(true),
+			},
+		},
+		H1: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				Prefix: "# ",
+				Color:  strPtr("#fab283"),
+				Bold:   boolPtr(true),
+			},
+		},
+		H2: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				Prefix: "## ",
+				Color:  strPtr("#fab283"),
+				Bold:   boolPtr(true),
+			},
+		},
+		H3: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				Prefix: "### ",
+				Color:  strPtr("#ffc09f"),
+				Bold:   boolPtr(true),
+			},
+		},
+		H4: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				Prefix: "#### ",
+				Color:  strPtr("#eeeeee"),
+				Bold:   boolPtr(true),
+			},
+		},
+		H5: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				Prefix: "##### ",
+				Color:  strPtr("#808080"),
+				Bold:   boolPtr(true),
+			},
+		},
+		H6: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				Prefix: "###### ",
+				Color:  strPtr("#808080"),
+			},
+		},
+		Strikethrough: glamouransi.StylePrimitive{
+			CrossedOut: boolPtr(true),
+			Color:      strPtr("#606060"),
+		},
+		Emph: glamouransi.StylePrimitive{
+			Color:  strPtr("#e5c07b"),
+			Italic: boolPtr(true),
+		},
+		Strong: glamouransi.StylePrimitive{
+			Color: strPtr("#f5a742"),
+			Bold:  boolPtr(true),
+		},
+		HorizontalRule: glamouransi.StylePrimitive{
+			Color:  strPtr("#3c3c3c"),
+			Format: "\n────────────────────────────────\n",
+		},
+		Item: glamouransi.StylePrimitive{
+			BlockPrefix: "• ",
+			Color:       strPtr("#fab283"),
+		},
+		Enumeration: glamouransi.StylePrimitive{
+			BlockPrefix: ". ",
+			Color:       strPtr("#56b6c2"),
+		},
+		Task: glamouransi.StyleTask{
+			StylePrimitive: glamouransi.StylePrimitive{},
+			Ticked:         "[✓] ",
+			Unticked:       "[ ] ",
+		},
+		Link: glamouransi.StylePrimitive{
+			Color:     strPtr("#5c9cf5"),
+			Underline: boolPtr(true),
+		},
+		LinkText: glamouransi.StylePrimitive{
+			Color: strPtr("#56b6c2"),
+		},
+		Image: glamouransi.StylePrimitive{
+			Color:     strPtr("#5c9cf5"),
+			Underline: boolPtr(true),
+		},
+		ImageText: glamouransi.StylePrimitive{
+			Color:  strPtr("#56b6c2"),
+			Format: "Image: {{.text}} →",
+		},
+		Code: glamouransi.StyleBlock{
+			StylePrimitive: glamouransi.StylePrimitive{
+				Prefix:          " ",
+				Suffix:          " ",
+				Color:           strPtr("#7fd88f"),
+				BackgroundColor: strPtr("#141414"),
+			},
+		},
+		CodeBlock: glamouransi.StyleCodeBlock{
+			StyleBlock: glamouransi.StyleBlock{
+				StylePrimitive: glamouransi.StylePrimitive{
+					Color: strPtr("#eeeeee"),
+				},
+				Margin: uintPtr(2),
+			},
+			Chroma: &glamouransi.Chroma{
+				Text:                glamouransi.StylePrimitive{Color: strPtr("#eeeeee")},
+				Error:               glamouransi.StylePrimitive{Color: strPtr("#e06c75")},
+				Comment:             glamouransi.StylePrimitive{Color: strPtr("#606060"), Italic: boolPtr(true)},
+				CommentPreproc:      glamouransi.StylePrimitive{Color: strPtr("#9d7cd8")},
+				Keyword:             glamouransi.StylePrimitive{Color: strPtr("#9d7cd8")},
+				KeywordReserved:     glamouransi.StylePrimitive{Color: strPtr("#9d7cd8")},
+				KeywordNamespace:    glamouransi.StylePrimitive{Color: strPtr("#e06c75")},
+				KeywordType:         glamouransi.StylePrimitive{Color: strPtr("#e5c07b")},
+				Operator:            glamouransi.StylePrimitive{Color: strPtr("#56b6c2")},
+				Punctuation:         glamouransi.StylePrimitive{Color: strPtr("#808080")},
+				Name:                glamouransi.StylePrimitive{Color: strPtr("#eeeeee")},
+				NameBuiltin:         glamouransi.StylePrimitive{Color: strPtr("#fab283")},
+				NameTag:             glamouransi.StylePrimitive{Color: strPtr("#e06c75")},
+				NameAttribute:       glamouransi.StylePrimitive{Color: strPtr("#e5c07b")},
+				NameClass:           glamouransi.StylePrimitive{Color: strPtr("#e5c07b")},
+				NameConstant:        glamouransi.StylePrimitive{Color: strPtr("#f5a742")},
+				NameDecorator:       glamouransi.StylePrimitive{Color: strPtr("#fab283")},
+				NameFunction:        glamouransi.StylePrimitive{Color: strPtr("#5c9cf5")},
+				LiteralNumber:       glamouransi.StylePrimitive{Color: strPtr("#f5a742")},
+				LiteralString:       glamouransi.StylePrimitive{Color: strPtr("#7fd88f")},
+				LiteralStringEscape: glamouransi.StylePrimitive{Color: strPtr("#56b6c2")},
+				GenericDeleted:      glamouransi.StylePrimitive{Color: strPtr("#e06c75")},
+				GenericEmph:         glamouransi.StylePrimitive{Italic: boolPtr(true)},
+				GenericInserted:     glamouransi.StylePrimitive{Color: strPtr("#7fd88f")},
+				GenericStrong:       glamouransi.StylePrimitive{Bold: boolPtr(true)},
+				GenericSubheading:   glamouransi.StylePrimitive{Color: strPtr("#fab283")},
+				Background:          glamouransi.StylePrimitive{BackgroundColor: strPtr("#141414")},
+			},
+		},
+		Table: glamouransi.StyleTable{
+			StyleBlock: glamouransi.StyleBlock{
+				StylePrimitive: glamouransi.StylePrimitive{
+					Color: strPtr("#eeeeee"),
+				},
+			},
+			CenterSeparator: strPtr("┼"),
+			ColumnSeparator: strPtr("│"),
+			RowSeparator:    strPtr("─"),
+		},
+		DefinitionDescription: glamouransi.StylePrimitive{
+			BlockPrefix: "\n🠶 ",
+		},
+	}
+}
+
 // simplifyLinks keeps link text and drops the URL, except for web links that
 // point somewhere else than their own label.
 func simplifyLinks(md string) string {
@@ -105,7 +291,7 @@ func markdown(s string, width int) string {
 	if !ok {
 		var err error
 		r, err = glamour.NewTermRenderer(
-			glamour.WithStandardStyle("dark"),
+			glamour.WithStyles(opencodeMarkdownStyle()),
 			glamour.WithWordWrap(width),
 		)
 		if err != nil {
@@ -178,27 +364,60 @@ func (b *block) renderText(width int) []string {
 	return strings.Split(out, "\n")
 }
 
-// renderUser is the person's message: a rail, a raised fill, and padding.
+// renderUser draws the person's message as an OpenCode UserMessage card:
+// subtle outer margin on the #0a0a0a canvas, warm #fab283 left rail, raised
+// #1e1e1e fill, and breathing room around multiline text.
 func (b *block) renderUser(width int) []string {
-	w := max(width, 12)
-	inner := w - 5 // rail, then two padding cells each side
+	margin := 2
+	if width < 48 {
+		margin = 1
+	}
+	if width < 32 {
+		margin = 0
+	}
+	cardW := max(width-margin*2, 12)
+	padX := 2
+	if cardW < 28 {
+		padX = 1
+	}
+	bodyW := max(cardW-1, 10) // cardW minus the 1-cell left rail
+	inner := max(bodyW-padX*2, 6)
+
 	lines := wrapText(b.text, inner)
-	out := make([]string, 0, len(lines))
+	if len(lines) == 0 {
+		lines = []string{""}
+	}
+
+	leftMargin := strings.Repeat(" ", margin)
+	rail := stUserRail.Render("┃")
+	padStr := strings.Repeat(" ", padX)
+
+	makeRow := func(text string) string {
+		content := padStr + text
+		fill := max(0, bodyW-ansi.StringWidth(content))
+		return leftMargin + rail + stUserText.Render(content+strings.Repeat(" ", fill))
+	}
+
+	out := make([]string, 0, len(lines)+2)
+	if width >= 44 {
+		out = append(out, makeRow(""))
+	}
 	for _, l := range lines {
-		pad := max(0, w-3-ansi.StringWidth(l))
-		body := stUserText.Render("  " + l + strings.Repeat(" ", pad))
-		out = append(out, stUserRail.Render("┃")+body)
+		out = append(out, makeRow(l))
+	}
+	if width >= 44 {
+		out = append(out, makeRow(""))
 	}
 	return out
 }
 
 var toolGlyph = map[string]string{
-	"read":    "◍",
-	"search":  "✳",
-	"edit":    "✎",
-	"write":   "✎",
-	"execute": "▸",
-	"fetch":   "↯",
+	"read":    "→",
+	"search":  "✱",
+	"edit":    "←",
+	"write":   "←",
+	"execute": "$",
+	"fetch":   "%",
 	"think":   "✻",
 	"plan":    "☰",
 	"delete":  "✕",
@@ -221,7 +440,7 @@ func (b *block) renderTool(width int, expanded, focused bool) []string {
 		glyph = stGreen.Render("✓")
 		titleStyle = stDim
 		if !b.started.IsZero() && !b.ended.IsZero() {
-			meta = stToolMeta.Render(" " + shortDur(b.ended.Sub(b.started)))
+			meta = stToolMeta.Render(" · " + shortDur(b.ended.Sub(b.started)))
 		}
 	case "failed":
 		glyph = stRed.Render("✗")
@@ -230,11 +449,11 @@ func (b *block) renderTool(width int, expanded, focused bool) []string {
 		glyph = stAccent.Render(spin())
 		titleStyle = stToolLive
 		if !b.started.IsZero() {
-			meta = stToolMeta.Render(" " + shortDur(time.Since(b.started)))
+			meta = stToolMeta.Render(" · " + shortDur(time.Since(b.started)))
 		}
 	}
 	if focused {
-		titleStyle = stText
+		titleStyle = stBoldText
 	}
 
 	tail := ""
@@ -242,7 +461,7 @@ func (b *block) renderTool(width int, expanded, focused bool) []string {
 		if expanded {
 			tail = stDisclose.Render("  ▾")
 		} else {
-			tail = stDisclose.Render("  ▸ " + detailSummary(b.detail, b.kind))
+			tail = "  " + styledDetailSummary(b.detail, b.kind)
 		}
 	}
 
@@ -254,7 +473,7 @@ func (b *block) renderTool(width int, expanded, focused bool) []string {
 		if !expanded {
 			limit = 3
 		}
-		lines = append(lines, b.detailLines(width-2, limit)...)
+		lines = append(lines, b.detailLines(max(width-2, 12), limit)...)
 	}
 	return lines
 }
@@ -269,15 +488,15 @@ func (b *block) renderThought(width int, expanded, focused bool) []string {
 		titleStyle = stText
 	}
 	if focused {
-		titleStyle = stText
+		titleStyle = stBoldText
 	}
-	glyph := stYellow.Render("✻")
+	glyph := stPurple.Render("✻")
 
 	head := "Thought"
 	tail := ""
 	if b.streaming {
-		head = " Thinking"
-		tail = stDisclose.Render("  " + spin())
+		head = "Thinking"
+		tail = stAccent.Render("  " + spin())
 	} else {
 		if s := thoughtTitle(t); s != "" {
 			head += ": " + s
@@ -292,8 +511,10 @@ func (b *block) renderThought(width int, expanded, focused bool) []string {
 	line := fitRow(glyph+" ", titleStyle.Render(head), tail, width)
 	lines := []string{line}
 	if expanded {
-		for _, l := range wrapText(t, width-4) {
-			lines = append(lines, stFaint.Italic(true).Render("  "+l))
+		boxW := max(width-4, 10)
+		bar := stRule.Render("│")
+		for _, l := range wrapText(t, max(boxW-2, 6)) {
+			lines = append(lines, "  "+bar+paintPanel(" "+stPanelDim.Italic(true).Render(l), boxW))
 		}
 	}
 	return lines
@@ -302,22 +523,24 @@ func (b *block) renderThought(width int, expanded, focused bool) []string {
 func (b *block) detailLines(width, limit int) []string {
 	var out []string
 	n := 0
+	bar := stRule.Render("│")
+	innerW := max(width-3, 8)
 	for _, d := range b.detail {
 		if limit >= 0 && n >= limit {
 			rest := len(b.detail) - n
 			if rest > 0 {
-				out = append(out, stToolMeta.Render(fmt.Sprintf("  … %d more lines", rest)))
+				out = append(out, "  "+bar+paintPanel(" "+stPanelFaint.Render(fmt.Sprintf("… %d more lines", rest)), innerW+1))
 			}
 			break
 		}
-		for _, l := range wrapText(d.text, width-2) {
-			out = append(out, "  "+styleDetail(d.kind, l))
+		for _, l := range wrapText(d.text, max(innerW-1, 6)) {
+			out = append(out, "  "+bar+styleDetailRow(d.kind, l, innerW+1))
 			n++
 		}
 		if limit >= 0 && n >= limit {
-			rest := len(b.detail) - (n)
+			rest := len(b.detail) - n
 			if rest > 0 {
-				out = append(out, stToolMeta.Render(fmt.Sprintf("  … %d more lines", rest)))
+				out = append(out, "  "+bar+paintPanel(" "+stPanelFaint.Render(fmt.Sprintf("… %d more lines", rest)), innerW+1))
 			}
 			break
 		}
@@ -325,57 +548,64 @@ func (b *block) detailLines(width, limit int) []string {
 	return out
 }
 
-func styleDetail(kind, s string) string {
+func styleDetailRow(kind, s string, width int) string {
+	text := " " + s
+	if ansi.StringWidth(text) > width {
+		text = ansi.Truncate(text, width, "…")
+	}
+	pad := max(0, width-ansi.StringWidth(text))
+	padded := text + strings.Repeat(" ", pad)
 	switch kind {
 	case "add":
-		return stDiffAdd.Render(s)
+		return stDiffAdd.Render(padded)
 	case "del":
-		return stDiffDel.Render(s)
+		return stDiffDel.Render(padded)
 	case "hdr":
-		return stDiffHdr.Render(s)
+		return stDiffHdr.Render(padded)
 	case "code":
-		return stCode.Render(s)
+		return stCode.Render(padded)
 	default:
-		return stDim.Render(s)
+		return stPanelDim.Render(padded)
 	}
 }
 
 func (b *block) renderPlan(width int) []string {
-	lines := []string{stBoldAcc.Render("Plan")}
+	lines := []string{stSecondary.Bold(true).Render("☰ Plan")}
 	for _, e := range b.entries {
 		switch e.status {
 		case "completed":
-			lines = append(lines, "  "+stGreen.Render("✔ ")+stFaint.Render(e.content))
+			lines = append(lines, "  "+stGreen.Render("✓ ")+stFaint.Strikethrough(true).Render(e.content))
 		case "in_progress":
-			lines = append(lines, "  "+stAccent.Render("◐ ")+stDim.Render(e.content))
+			lines = append(lines, "  "+stAccent.Render("◐ ")+stText.Render(e.content))
 		default:
-			lines = append(lines, "  "+stFaint.Render("◻ ")+stFaint.Render(e.content))
+			lines = append(lines, "  "+stFaint.Render("○ ")+stDim.Render(e.content))
 		}
 	}
 	return lines
 }
 
 func (b *block) renderNotice(width int) []string {
-	return prefixLines(wrapText(b.text, width), stFaint.Render("· "), stFaint.Render("  "))
+	return prefixLines(wrapText(b.text, max(width-2, 8)), stFaint.Render("· "), stFaint.Render("  "))
 }
 
 func (b *block) renderError(width int) []string {
-	return prefixLines(wrapText(b.text, width-2), stRed.Render("! "), stRed.Render("  "))
+	return prefixLines(wrapText(b.text, max(width-2, 8)), stRed.Bold(true).Render("! "), stRed.Render("  "))
 }
 
-// renderTurn is the receipt at the end of a turn: who answered, how long it took.
+// renderTurn is the OpenCode-style AssistantFooter receipt at the end of a turn.
 func (b *block) renderTurn(width int) []string {
 	parts := []string{}
 	if b.agent != "" {
-		parts = append(parts, b.agent)
+		parts = append(parts, stDim.Render(b.agent))
 	}
 	if b.model != "" {
-		parts = append(parts, b.model)
+		parts = append(parts, stFaint.Render(b.model))
 	}
 	if d := b.ended.Sub(b.started); d > 0 {
-		parts = append(parts, shortDur(d))
+		parts = append(parts, stFaint.Render(shortDur(d)))
 	}
-	return []string{stFaint.Render(strings.Join(parts, " · "))}
+	sep := stFaint.Render(" · ")
+	return []string{stAccent.Render("▣ ") + strings.Join(parts, sep)}
 }
 
 // ---------- helpers ----------
@@ -419,6 +649,39 @@ func shortDur(d time.Duration) string {
 		return fmt.Sprintf("%.1fs", d.Seconds())
 	default:
 		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+}
+
+func styledDetailSummary(detail []detailLine, kind blockKind) string {
+	if kind == bkThought || len(detail) == 0 {
+		return stDisclose.Render("▸")
+	}
+	adds, dels, other := 0, 0, 0
+	for _, d := range detail {
+		switch d.kind {
+		case "add":
+			adds++
+		case "del":
+			dels++
+		case "hdr":
+		default:
+			other++
+		}
+	}
+	switch {
+	case adds > 0 || dels > 0:
+		var parts []string
+		if adds > 0 {
+			parts = append(parts, stGreen.Render(fmt.Sprintf("+%d", adds)))
+		}
+		if dels > 0 {
+			parts = append(parts, stRed.Render(fmt.Sprintf("−%d", dels)))
+		}
+		return stDisclose.Render("▸ ") + strings.Join(parts, " ")
+	case other == 1:
+		return stDisclose.Render("▸ 1 line")
+	default:
+		return stDisclose.Render(fmt.Sprintf("▸ %d lines", other))
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"sort"
 	"strings"
 	"time"
 
@@ -15,6 +14,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	ansi "github.com/charmbracelet/x/ansi"
+)
+
+const (
+	defaultPlaceholder = "Ask anything…  (shift+enter newline · / for commands)"
+	maxComposerRows    = 8
 )
 
 // animOff turns off the spinner and shimmer for people who want a still screen.
@@ -80,8 +84,9 @@ type model struct {
 	commands  []acp.Command
 	tier      string
 
-	// sessions
-	pick picker
+	// sessions & instant cache
+	pick   picker
+	scache sessionCache
 
 	// attaching captures the history the agent replays during session/load
 	attaching  string
@@ -117,24 +122,40 @@ func Resumed(res acp.SessionResult, replay []acp.Update) Option {
 // New builds the TUI model for an initialized ACP session.
 func New(c *acp.Client, ev chan Event, sess acp.SessionResult, cwd string, opts ...Option) *model {
 	ta := textarea.New()
-	ta.Placeholder = "Ask antigravity anything…  (/ for commands)"
+	ta.Placeholder = defaultPlaceholder
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 0
+	ta.DynamicHeight = true
+	ta.MinHeight = 1
+	ta.MaxHeight = maxComposerRows
+	ta.MaxContentHeight = 10000
+	ta.EndOfBufferCharacter = ' '
 	ta.SetVirtualCursor(true)
-	ta.Prompt = "❯ "
+	ta.SetHeight(1)
+	ta.SetPromptFunc(2, func(info textarea.PromptInfo) string {
+		if info.LineNumber == 0 {
+			return "❯ "
+		}
+		return "  "
+	})
 	ta.Focus()
 
 	km := textarea.DefaultKeyMap()
-	km.InsertNewline = key.NewBinding(key.WithKeys("alt+enter", "ctrl+j"), key.WithHelp("alt+enter", "newline"))
+	km.InsertNewline = key.NewBinding(
+		key.WithKeys("shift+enter", "alt+enter", "ctrl+j", "ctrl+enter"),
+		key.WithHelp("shift+enter", "newline"),
+	)
 	ta.KeyMap = km
 
 	st := ta.Styles()
-	st.Focused.Base = lipgloss.NewStyle()
-	st.Focused.CursorLine = lipgloss.NewStyle()
-	st.Focused.Prompt = stAccent
-	st.Focused.Placeholder = stFaint
-	st.Focused.Text = stText
+	st.Focused.Base = lipgloss.NewStyle().Background(colPanel)
+	st.Focused.CursorLine = lipgloss.NewStyle().Foreground(colText).Background(colPanel)
+	st.Focused.Prompt = lipgloss.NewStyle().Foreground(colAccent).Background(colPanel).Bold(true)
+	st.Focused.Placeholder = lipgloss.NewStyle().Foreground(colFaint).Background(colPanel)
+	st.Focused.Text = lipgloss.NewStyle().Foreground(colText).Background(colPanel)
+	st.Focused.EndOfBuffer = lipgloss.NewStyle().Foreground(colPanel).Background(colPanel)
 	st.Blurred = st.Focused
+	st.Cursor.Color = colAccent
 	ta.SetStyles(st)
 
 	m := &model{
@@ -195,7 +216,11 @@ func (m *model) cfgName(id string) string {
 }
 
 func (m *model) Init() tea.Cmd {
-	return tea.Batch(textarea.Blink, waitEvent(m.ev))
+	cmds := []tea.Cmd{textarea.Blink, waitEvent(m.ev)}
+	if cmd := m.prefetchSessions("cwd"); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	return tea.Batch(cmds...)
 }
 
 // ---------- commands ----------
@@ -367,7 +392,7 @@ func (m *model) optionList(id string) string {
 		for _, c := range o.Options {
 			mark := "  "
 			if c.Value == o.CurrentValue {
-				mark = "* "
+				mark = "● "
 			}
 			line := mark + c.Name
 			if c.Name != c.Value {
@@ -403,10 +428,35 @@ func (m *model) submitInput() tea.Cmd {
 		return nil
 	}
 	m.input.Reset()
+	m.input.SetHeight(1)
 	m.prompt = nil
 	m.psel = 0
-	m.input.SetHeight(m.inputHeight())
 	return m.submit(v)
+}
+
+// inputMultiline reports whether the composer currently spans more than one
+// visual line (either via explicit newlines or soft-wrapping).
+func (m *model) inputMultiline() bool {
+	if m.input.LineCount() > 1 || m.input.Height() > 1 {
+		return true
+	}
+	return m.input.LineInfo().Height > 1
+}
+
+// continueBackslash turns a trailing "\" + Enter into a newline, giving users
+// on terminals without Shift+Enter disambiguation a universal multiline escape.
+func (m *model) continueBackslash() bool {
+	v := m.input.Value()
+	if !strings.HasSuffix(v, "\\") {
+		return false
+	}
+	// Only strip if the cursor is at the end of the last line.
+	if m.input.Line() != m.input.LineCount()-1 {
+		return false
+	}
+	m.input.SetValue(v[:len(v)-1] + "\n")
+	m.input.MoveToEnd()
+	return true
 }
 
 func (m *model) updatePalette() {
@@ -431,7 +481,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"help", "sessions", "fork", "model", "mode", "effort", "context", "new", "clear", "quit"} {
+	for _, n := range []string{"sessions", "new", "fork", "model", "mode", "effort", "context", "clear", "help", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -444,6 +494,38 @@ func (m *model) allCommands() []string {
 	return out
 }
 
+func (m *model) commandDesc(cmd string) string {
+	switch cmd {
+	case "/sessions":
+		return "resume or switch session"
+	case "/new":
+		return "start a fresh session"
+	case "/fork":
+		return "branch this session"
+	case "/model":
+		return "switch model"
+	case "/mode":
+		return "default · accept-edits · auto · plan"
+	case "/effort":
+		return "low · medium · high"
+	case "/context":
+		return "show context token usage"
+	case "/clear":
+		return "clear transcript"
+	case "/help":
+		return "show commands and keys"
+	case "/quit":
+		return "exit agytui"
+	}
+	name := strings.TrimPrefix(cmd, "/")
+	for _, c := range m.commands {
+		if c.Name == name {
+			return c.Description
+		}
+	}
+	return ""
+}
+
 // ---------- update ----------
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -454,7 +536,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if m.busy {
+		if m.busy || m.attaching != "" || m.pick.loading {
 			return m, tick()
 		}
 		return m, nil
@@ -466,7 +548,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case turnDoneMsg:
 		m.busy = false
-		m.input.Placeholder = "Ask antigravity anything…  (/ for commands)"
+		m.input.Placeholder = defaultPlaceholder
 		m.finalizeText()
 		if msg.err != nil && !strings.Contains(msg.err.Error(), "cancelled") {
 			m.blocks = append(m.blocks, &block{kind: bkError, text: msg.err.Error()})
@@ -480,7 +562,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 		}
 		m.follow = true
-		return m, nil
+		return m, m.prefetchSessions("cwd")
 
 	case configDoneMsg:
 		if msg.err != nil {
@@ -489,11 +571,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if len(msg.cfg) > 0 {
 			m.cfg = msg.cfg
-			for _, o := range m.cfg {
-				if o.ID == "mode" && o.CurrentValue != "" {
-					m.mode = o.CurrentValue
-				}
-			}
+			m.refreshConfigValues()
 		}
 		m.notice(fmt.Sprintf("%s → %s", msg.id, m.cfgName(msg.id)))
 		return m, nil
@@ -515,34 +593,23 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.res.ConfigOptions) > 0 {
 			m.cfg = msg.res.ConfigOptions
 		}
+		m.refreshConfigValues()
 		m.blocks = nil
 		m.groups = map[string]bool{}
 		m.used, m.size = 0, 0
 		m.cost = ""
 		m.notice("started a new session " + shortID(m.sessionID))
-		return m, nil
+		return m, m.prefetchSessions("cwd")
 
 	case sessionsMsg:
-		m.pick.loading = false
-		if msg.err != nil {
-			m.pick.err = msg.err.Error()
-			m.pick.all = nil
-			m.pick.shown = nil
-			return m, nil
-		}
-		m.pick.err = ""
-		m.pick.all = msg.sessions
-		sort.SliceStable(m.pick.all, func(i, j int) bool {
-			return m.pick.all[i].UpdatedAt.After(m.pick.all[j].UpdatedAt)
-		})
-		m.pickRefresh()
-		return m, nil
+		return m, m.applySessionsMsg(msg)
 
 	case attachMsg:
 		if msg.err != nil {
 			m.attaching = ""
 			m.replay = nil
 			m.attachRes = nil
+			m.input.Placeholder = defaultPlaceholder
 			m.notice("could not open session: " + msg.err.Error())
 			return m, nil
 		}
@@ -559,6 +626,29 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.finishAttach()
 		return m, nil
+
+	case tea.PasteMsg:
+		if len(m.perms) > 0 {
+			return m, nil
+		}
+		if m.pick.open {
+			clean := strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " ")
+			clean = strings.ReplaceAll(clean, "\r", " ")
+			m.pick.filter += clean
+			m.pickRefresh()
+			return m, nil
+		}
+		if m.focusMode {
+			m.focusMode = false
+			m.focusKey = ""
+		}
+		// Normalize CRLF / CR so bracketed pastes always produce real newlines.
+		normalized := strings.ReplaceAll(msg.Content, "\r\n", "\n")
+		normalized = strings.ReplaceAll(normalized, "\r", "\n")
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(tea.PasteMsg{Content: normalized})
+		m.updatePalette()
+		return m, cmd
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
@@ -590,8 +680,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.handleClick(msg.Y)
 		}
 		return m, nil
+
+	default:
+		// Forward non-key messages (e.g. cursor.BlinkMsg) to the textarea so the
+		// virtual cursor blinks and stays in sync.
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return m, cmd
 	}
-	return m, nil
 }
 
 // handleClick toggles the row under the pointer, or opens a session in the picker.
@@ -604,6 +700,7 @@ func (m *model) handleClick(y int) tea.Cmd {
 			return nil
 		}
 		if s := m.pickSel(); s != nil {
+			m.title = s.Title
 			return m.beginAttach(s.SessionID, false)
 		}
 		return nil
@@ -612,11 +709,11 @@ func (m *model) handleClick(y int) tea.Cmd {
 	if row < 0 || row >= len(m.screenKeys) {
 		return nil
 	}
-	key := m.screenKeys[row]
-	if key == "" {
+	k := m.screenKeys[row]
+	if k == "" {
 		return nil
 	}
-	m.toggle(key)
+	m.toggle(k)
 	return nil
 }
 
@@ -670,14 +767,21 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		if m.input.Value() != "" {
 			m.input.Reset()
-			m.input.SetHeight(m.inputHeight())
+			m.input.SetHeight(1)
+			m.prompt = nil
+			m.psel = 0
 			return m, nil
 		}
 		return m, nil
 	case "enter":
 		if len(m.prompt) > 0 && m.input.Value() != m.prompt[m.psel] {
 			m.input.SetValue(m.prompt[m.psel])
+			m.input.CursorEnd()
 			m.prompt = nil
+			return m, nil
+		}
+		if m.continueBackslash() {
+			m.updatePalette()
 			return m, nil
 		}
 		m.prompt = nil
@@ -705,6 +809,11 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.inputMultiline() {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			return m, cmd
+		}
 		m.follow = false
 		m.scroll--
 		if m.scroll < 0 {
@@ -715,6 +824,11 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if len(m.prompt) > 0 {
 			m.psel = (m.psel + 1) % len(m.prompt)
 			return m, nil
+		}
+		if m.inputMultiline() {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			return m, cmd
 		}
 		m.scroll++
 		m.clampScrollBottom()
@@ -742,7 +856,6 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
-	m.input.SetHeight(m.inputHeight())
 	m.updatePalette()
 	return m, cmd
 }
@@ -956,12 +1069,12 @@ func (m *model) addToolContent(b *block, u acp.Update) {
 	}
 }
 
-func capLines(lines []string, max int) []string {
-	if len(lines) <= max {
+func capLines(lines []string, limit int) []string {
+	if len(lines) <= limit {
 		return lines
 	}
-	out := append([]string{}, lines[:max]...)
-	out = append(out, fmt.Sprintf("… %d more lines", len(lines)-max))
+	out := append([]string{}, lines[:limit]...)
+	out = append(out, fmt.Sprintf("… %d more lines", len(lines)-limit))
 	return out
 }
 
@@ -978,32 +1091,36 @@ func trimBlank(lines []string) []string {
 
 // ---------- layout & rendering ----------
 
-func (m *model) layout() {
+func (m *model) composerGeometry() (outerPad, cardW, textW int) {
 	w := m.width
 	if w < 24 {
 		w = 24
 	}
-	m.input.SetWidth(max(w-5, 10))
-	m.input.SetHeight(m.inputHeight())
+	outerPad = 2
+	if w < 48 {
+		outerPad = 1
+	}
+	if w < 32 {
+		outerPad = 0
+	}
+	cardW = max(w-outerPad*2, 16)
+	// Inside card: 1-cell left rail + 1-cell left pad + textW + 1-cell right pad
+	textW = max(cardW-3, 10)
+	return outerPad, cardW, textW
 }
 
-// inputHeight grows the composer with its content, up to six rows.
-func (m *model) inputHeight() int {
-	n := 1 + strings.Count(m.input.Value(), "\n")
-	if n < 1 {
-		n = 1
-	}
-	if n > 6 {
-		n = 6
-	}
-	return n
+func (m *model) layout() {
+	_, _, textW := m.composerGeometry()
+	m.input.SetWidth(textW)
 }
 
 func (m *model) headerHeight() int { return 2 }
 func (m *model) footerHeight() int { return 1 }
 
 func (m *model) bodyHeight() int {
-	h := m.height - m.headerHeight() - m.footerHeight() - lipgloss.Height(m.composerView()) - 3
+	// Total lines = header (2) + body + composer + footer (1)
+	compH := lipgloss.Height(m.composerView())
+	h := m.height - m.headerHeight() - m.footerHeight() - compH
 	if h < 4 {
 		h = 4
 	}
@@ -1011,12 +1128,12 @@ func (m *model) bodyHeight() int {
 }
 
 func (m *model) clampScrollBottom() {
-	max := m.lineCount - m.bodyHeight()
-	if max < 0 {
-		max = 0
+	maxScroll := m.lineCount - m.bodyHeight()
+	if maxScroll < 0 {
+		maxScroll = 0
 	}
-	if m.scroll >= max {
-		m.scroll = max
+	if m.scroll >= maxScroll {
+		m.scroll = maxScroll
 		m.follow = true
 	}
 }
@@ -1029,19 +1146,101 @@ func (m *model) contentWidth() int {
 	return w
 }
 
-func (m *model) splash(w int) []string {
-	var b strings.Builder
-	b.WriteString("\n")
-	b.WriteString(stBoldAcc.Render("agytui") + stFaint.Render("  ·  antigravity over ACP") + "\n\n")
-	b.WriteString(stDim.Render("model   ") + stText.Render(m.cfgName("model")) + "\n")
-	b.WriteString(stDim.Render("mode    ") + stText.Render(m.mode) + "\n")
-	b.WriteString(stDim.Render("effort  ") + stText.Render(m.cfgValue("thought_level")) + "\n")
-	if m.tier != "" {
-		b.WriteString(stDim.Render("account ") + stText.Render(m.tier) + "\n")
+func (m *model) modeRailStyle() lipgloss.Style {
+	if m.busy || m.attaching != "" {
+		return lipgloss.NewStyle().Foreground(colAccent).Background(colBg)
 	}
-	b.WriteString("\n")
-	b.WriteString(stFaint.Render("type a message · / for commands · /sessions to resume") + "\n")
-	return indentLines(strings.Split(b.String(), "\n"))
+	switch strings.ToLower(m.mode) {
+	case "plan":
+		return lipgloss.NewStyle().Foreground(colSecondary).Background(colBg)
+	case "accept-edits", "auto":
+		return lipgloss.NewStyle().Foreground(colGreen).Background(colBg)
+	default:
+		return lipgloss.NewStyle().Foreground(colAccent).Background(colBg)
+	}
+}
+
+func (m *model) modeBadgeStyle() lipgloss.Style {
+	switch strings.ToLower(m.mode) {
+	case "plan":
+		return lipgloss.NewStyle().Foreground(colSecondary).Background(colPanel).Bold(true)
+	case "accept-edits", "auto":
+		return lipgloss.NewStyle().Foreground(colGreen).Background(colPanel).Bold(true)
+	default:
+		return lipgloss.NewStyle().Foreground(colAccent).Background(colPanel).Bold(true)
+	}
+}
+
+func (m *model) splash(w, bh int) []string {
+	cardW := min(max(w-4, 24), 60)
+	inner := max(cardW-4, 16)
+
+	var blockLines []string
+	// OpenCode-inspired centered wordmark
+	logo := stBoldAcc.Render("agytui") + stFaint.Render("  ·  antigravity")
+	blockLines = append(blockLines, centerLine(logo, m.width))
+	blockLines = append(blockLines, "")
+
+	// Subtle #141414 info panel
+	kv := func(k, v string) string {
+		if v == "" {
+			return ""
+		}
+		left := stPanelFaint.Render(fmt.Sprintf("%-8s", k))
+		val := stPanelText.Render(truncateTo(v, max(inner-10, 6)))
+		return paintPanel("  "+left+val, cardW)
+	}
+	var rows []string
+	if r := kv("model", m.cfgName("model")); r != "" {
+		rows = append(rows, r)
+	}
+	if r := kv("mode", m.mode); r != "" {
+		rows = append(rows, r)
+	}
+	if r := kv("effort", m.cfgValue("thought_level")); r != "" {
+		rows = append(rows, r)
+	}
+	if m.tier != "" {
+		rows = append(rows, kv("account", m.tier))
+	}
+	rows = append(rows, kv("folder", shortPath(m.cwd, max(inner-10, 6))))
+
+	rail := stUserRail.Render("┃")
+	leftPad := strings.Repeat(" ", max((m.width-cardW-1)/2, 0))
+	blockLines = append(blockLines, leftPad+rail+paintPanel("", cardW))
+	for _, r := range rows {
+		blockLines = append(blockLines, leftPad+rail+r)
+	}
+	blockLines = append(blockLines, leftPad+rail+paintPanel("", cardW))
+	blockLines = append(blockLines, "")
+
+	hints := stFaint.Render("/sessions") + stDim.Render(" resume  ·  ") +
+		stFaint.Render("/model") + stDim.Render(" switch  ·  ") +
+		stFaint.Render("/help") + stDim.Render(" commands")
+	if m.width < 52 {
+		hints = stFaint.Render("/sessions · /model · /help")
+	}
+	blockLines = append(blockLines, centerLine(hints, m.width))
+
+	// Vertically center within the body viewport
+	topPad := (bh - len(blockLines)) / 2
+	if topPad < 1 {
+		topPad = 0
+	}
+	out := make([]string, 0, topPad+len(blockLines))
+	for i := 0; i < topPad; i++ {
+		out = append(out, "")
+	}
+	out = append(out, blockLines...)
+	return out
+}
+
+func centerLine(s string, width int) string {
+	vis := ansi.StringWidth(s)
+	if vis >= width {
+		return ansi.Truncate(s, width, "…")
+	}
+	return strings.Repeat(" ", (width-vis)/2) + s
 }
 
 func (m *model) headerView() string {
@@ -1051,146 +1250,243 @@ func (m *model) headerView() string {
 		name = shortID(m.sessionID)
 	}
 
-	status := stFaint.Render("ready")
-	if m.busy {
-		status = shimmer("working", stAccent.Render, stBoldText.Render)
+	var status string
+	switch {
+	case m.attaching != "":
+		status = shimmer("● opening", stPanelAccent.Render, stPanelBold.Render)
+	case m.busy:
+		status = shimmer("● working", stPanelAccent.Render, stPanelBold.Render)
+	default:
+		status = stPanelGreen.Render("● ") + stPanelFaint.Render("ready")
 	}
-	if m.attaching != "" {
-		status = shimmer("opening", stAccent.Render, stBoldText.Render)
+
+	right1 := status
+	if m.size > 0 && w >= 52 {
+		pct := (m.used * 100) / m.size
+		ctxTxt := stPanelFaint.Render(fmt.Sprintf("%s · %d%%", fmtTokens(m.used), pct))
+		right1 = ctxTxt + stPanelFaint.Render("   ") + status
 	}
-	right := status + " "
+	right1 += "  "
 
-	room := max(w-ansi.StringWidth(right)-12, 6)
-	left := stBoldAcc.Render("agytui") + stFaint.Render(" · ") + stText.Render(truncateTo(name, room))
-	line1 := spread(left, right, w)
+	room := max(w-ansi.StringWidth(right1)-14, 6)
+	left1 := "  " + stPanelBoldAc.Render("agytui") + stPanelFaint.Render(" · ") + stPanelBold.Render(truncateTo(name, room))
+	line1 := paintPanel(spread(left1, right1, w), w)
 
-	cwdTxt := stFaint.Render(shortPath(m.cwd, max(w-12, 8)))
-	line2 := ansi.Truncate(spread(cwdTxt, stFaint.Render(shortID(m.sessionID)), w), w, "")
+	// OpenCode-style half-block bottom edge separates the #141414 bar cleanly
+	// from the #0A0A0A transcript canvas without wasting a full empty row.
+	line2 := stPanelCap.Render(strings.Repeat("▀", max(w, 0)))
+
 	return line1 + "\n" + line2
 }
 
 func (m *model) composerView() string {
 	w := m.width
-	box := stComposer
-	if m.busy {
-		box = stComposerBusy
+	outerPad, cardW, textW := m.composerGeometry()
+	m.input.SetWidth(textW)
+
+	bodyW := max(cardW-1, 10) // cardW minus the 1-cell left rail
+	margin := strings.Repeat(" ", outerPad)
+	railStyle := m.modeRailStyle()
+	rail := railStyle.Render("┃")
+
+	var rows []string
+
+	// Floating slash autocomplete menu directly above composer when active
+	if pal := m.paletteView(outerPad, cardW); len(pal) > 0 {
+		rows = append(rows, pal...)
 	}
-	inner := max(w-5, 10)
-	m.input.SetWidth(inner)
-	out := box.Width(w).Render(m.input.View())
-	if p := m.paletteView(w); p != "" {
-		out = p + "\n" + out
+
+	// Top subtle spacing inside the composer card
+	rows = append(rows, paintCanvas(margin+rail+paintPanel("", bodyW), w))
+
+	// Textarea lines (multiline + dynamic height)
+	taLines := strings.Split(m.input.View(), "\n")
+	for _, l := range taLines {
+		rows = append(rows, paintCanvas(margin+rail+paintPanel(" "+l, bodyW), w))
 	}
-	return out
+
+	// OpenCode-style metadata bar inside bottom of the composer card
+	var metaParts []string
+	modeLabel := m.mode
+	if modeLabel == "" {
+		modeLabel = "default"
+	}
+	metaParts = append(metaParts, m.modeBadgeStyle().Render(modeLabel))
+	if n := m.cfgName("model"); n != "" {
+		metaParts = append(metaParts, stPanelText.Render(n))
+	}
+	if e := m.cfgValue("thought_level"); e != "" {
+		metaParts = append(metaParts, stPanelFaint.Render(e))
+	}
+	if m.cost != "" {
+		metaParts = append(metaParts, stPanelFaint.Render(m.cost))
+	}
+	sep := stPanelFaint.Render(" · ")
+
+	var rightMeta string
+	if lc := m.input.LineCount(); lc > 1 {
+		rightMeta = stPanelAccent.Render(fmt.Sprintf("%d lines", lc)) + stPanelFaint.Render(" · enter send")
+	} else if m.busy {
+		rightMeta = stPanelAccent.Render("esc interrupt")
+	} else if m.size > 0 && w < 52 {
+		rightMeta = stPanelFaint.Render("ctx " + fmtTokens(m.used) + "/" + fmtTokens(m.size))
+	} else {
+		rightMeta = stPanelFaint.Render("shift+enter newline")
+	}
+
+	rightW := ansi.StringWidth(rightMeta)
+	for len(metaParts) > 1 && ansi.StringWidth(" "+strings.Join(metaParts, sep))+rightW+3 > bodyW {
+		metaParts = metaParts[:len(metaParts)-1]
+	}
+	leftMeta := " " + strings.Join(metaParts, sep)
+	if ansi.StringWidth(leftMeta)+rightW+2 > bodyW {
+		rightMeta = ""
+	}
+	var metaRow string
+	if rightMeta != "" {
+		metaRow = spread(leftMeta, rightMeta+" ", bodyW)
+	} else {
+		metaRow = truncateTo(leftMeta, bodyW)
+	}
+	rows = append(rows, paintCanvas(margin+rail+paintPanel(metaRow, bodyW), w))
+
+	// OpenCode SplitBorder half-block bottom edge (╹ + ▀ in #141414 on #0A0A0A)
+	rows = append(rows, paintCanvas(margin+railStyle.Render("╹")+stPanelCap.Render(strings.Repeat("▀", bodyW)), w))
+
+	return strings.Join(rows, "\n")
 }
 
-// paletteView is the one-line command hint shown while typing a slash command.
-func (m *model) paletteView(w int) string {
+// paletteView renders an OpenCode-style elevated command suggestion popup above the composer.
+func (m *model) paletteView(outerPad, cardW int) []string {
 	if len(m.prompt) == 0 {
-		return ""
+		return nil
 	}
+	w := m.width
+	margin := strings.Repeat(" ", outerPad)
+	rail := stRailDim.Render("┃")
+	bodyW := max(cardW-1, 10)
+
 	lo := 0
-	if m.psel > 4 {
-		lo = m.psel - 4
+	maxShow := 6
+	if m.psel >= maxShow {
+		lo = m.psel - maxShow + 1
 	}
-	var chips []string
-	for i := lo; i < len(m.prompt) && len(chips) < 6; i++ {
+	var out []string
+	for i := lo; i < len(m.prompt) && len(out) < maxShow; i++ {
+		cmd := m.prompt[i]
+		desc := m.commandDesc(cmd)
 		if i == m.psel {
-			chips = append(chips, stSelected.Render(" "+m.prompt[i]+" "))
+			left := " ❯ " + cmd
+			row := left
+			if desc != "" && bodyW-ansi.StringWidth(left) > 12 {
+				row = spread(left, truncateTo(desc, bodyW-ansi.StringWidth(left)-3)+" ", bodyW)
+			} else {
+				row = left + strings.Repeat(" ", max(0, bodyW-ansi.StringWidth(left)))
+			}
+			out = append(out, paintCanvas(margin+rail+stSelected.Render(truncateTo(row, bodyW)), w))
 		} else {
-			chips = append(chips, stDim.Render(" "+m.prompt[i]+" "))
+			left := "   " + stPanelText.Render(cmd)
+			row := left
+			if desc != "" && bodyW-ansi.StringWidth(left) > 12 {
+				row = spread(left, stPanelFaint.Render(truncateTo(desc, bodyW-ansi.StringWidth(left)-3))+" ", bodyW)
+			}
+			out = append(out, paintCanvas(margin+rail+paintPanel(row, bodyW), w))
 		}
 	}
-	line := "  " + strings.Join(chips, " ")
-	if ansi.StringWidth(line) > w {
-		line = ansi.Truncate(line, w, "…")
-	}
-	return line
+	// Subtle divider between popup and composer
+	out = append(out, paintCanvas(margin+rail+paintPanel(stPanelRule.Render(strings.Repeat("─", bodyW)), bodyW), w))
+	return out
 }
 
 func (m *model) footerView() string {
 	w := m.width
-	var parts []string
-	if n := m.cfgName("model"); n != "" {
-		parts = append(parts, stText.Render(n))
-	}
-	if m.mode != "" {
-		parts = append(parts, stDim.Render(m.mode))
-	}
-	if e := m.cfgValue("thought_level"); e != "" {
-		parts = append(parts, stFaint.Render(e))
-	}
-	if m.size > 0 {
-		parts = append(parts, stFaint.Render("ctx "+fmtTokens(m.used)+"/"+fmtTokens(m.size)))
-	}
-	if m.cost != "" {
-		parts = append(parts, stFaint.Render(m.cost))
+	outerPad, _, _ := m.composerGeometry()
+	pad := strings.Repeat(" ", outerPad)
+
+	var hints []string
+	switch {
+	case m.focusMode:
+		hints = []string{"↑↓ move · enter expand · ctrl+o all · esc done", "↑↓ · enter · esc"}
+	case len(m.perms) > 0:
+		hints = []string{"1-9 choose · y allow · a always · n deny", "y allow · n deny"}
+	case m.pick.open:
+		hints = []string{"↑↓ move · enter open · ^f fork · ^n new · tab folders · esc close", "enter open · ^f fork · esc"}
+	case m.attaching != "":
+		hints = []string{"opening session…", "opening…"}
+	case m.busy:
+		hints = []string{"esc interrupt · ctrl+o tools · ↑↓ scroll", "esc stop"}
+	default:
+		hints = []string{"/sessions resume · tab tools · ctrl+o expand all · esc clear", "/sessions · ctrl+o · /help", "/help"}
 	}
 
-	hints := []string{"tab or click to expand · ctrl+o all · /sessions resume · esc stop", "tab expand · ctrl+o all · /sessions", "ctrl+o"}
-	if m.focusMode {
-		hints = []string{"↑↓ move · enter expand · esc done", "enter · esc"}
-	} else if len(m.perms) > 0 {
-		hints = []string{"1-9 choose · y allow · a always · n deny", "y allow · n deny"}
-	} else if m.pick.open {
-		hints = []string{"enter open · f fork · esc close", "enter · esc"}
-	} else if m.attaching != "" {
-		hints = []string{"opening session…", "opening…"}
-	} else if m.busy {
-		hints = []string{"esc to interrupt", "esc stop"}
+	var leftRaw, leftStyled string
+	if !m.follow && m.lineCount > m.bodyHeight() {
+		leftRaw = "↑ scrolled · pgdn to bottom"
+		leftStyled = stAccent.Render("↑ scrolled") + stFaint.Render(" · pgdn to bottom")
+	} else {
+		leftRaw = shortPath(m.cwd, max(w/3, 10))
+		if m.tier != "" && w >= 72 {
+			leftRaw += " · " + m.tier
+		}
+		leftStyled = stFaint.Render(leftRaw)
 	}
-	sep := stFaint.Render(" · ")
 
 	hint := hints[len(hints)-1]
 	for _, h := range hints {
-		if ansi.StringWidth(" "+strings.Join(parts, sep))+ansi.StringWidth(h)+2 <= w {
+		if ansi.StringWidth(pad+leftRaw)+ansi.StringWidth(h)+outerPad+4 <= w {
 			hint = h
 			break
 		}
 	}
-	for len(parts) > 1 {
-		if ansi.StringWidth(" "+strings.Join(parts, sep))+ansi.StringWidth(hint)+2 <= w {
-			break
-		}
-		parts = parts[:len(parts)-1]
+
+	var left string
+	if ansi.StringWidth(pad+leftRaw)+ansi.StringWidth(hint)+outerPad+4 <= w {
+		left = pad + leftStyled
+	} else {
+		left = pad
 	}
-	left := " " + strings.Join(parts, sep)
-	if room := w - ansi.StringWidth(hint) - 2; ansi.StringWidth(left) > room {
-		left = ansi.Truncate(left, max(room, 0), "…")
-	}
-	hintStyle := stFaint.Render(hint)
+
+	hintStyled := stFaint.Render(hint)
 	if m.focusMode || m.pick.open {
-		hintStyle = stAccent.Render(hint)
+		hintStyled = stAccent.Render(hint)
 	}
 	if m.attaching != "" {
-		hintStyle = stAccent.Render(shimmer(hint, stAccent.Render, stBoldText.Render))
+		hintStyled = shimmer(hint, stAccent.Render, stBoldText.Render)
 	}
-	return ansi.Truncate(spread(left, hintStyle+" ", w), w, "")
+	return paintCanvas(spread(left, hintStyled+pad, w), w)
 }
 
 func (m *model) permView() string {
 	req := m.perms[0]
-	var b strings.Builder
-	b.WriteString(stModalTitle.Render("Permission required") + "\n\n")
-	b.WriteString(stText.Render(req.ToolCall) + "\n")
+	bw := min(max(m.width-4, 24), 72)
+	inner := max(bw-stModalBox.GetHorizontalFrameSize(), 16)
+
+	var lines []string
+	lines = append(lines, paintPanel(spread(stModalTitle.Render("Permission required"), stModalHint.Render("esc deny"), inner), inner))
+	lines = append(lines, paintPanel(stPanelRule.Render(strings.Repeat("─", inner)), inner))
+	lines = append(lines, paintPanel(stPanelBold.Render(truncateTo(req.ToolCall, inner)), inner))
 	if req.Kind != "" {
-		b.WriteString(stFaint.Render(req.Kind) + "\n")
+		lines = append(lines, paintPanel(stPanelFaint.Render(truncateTo(req.Kind, inner)), inner))
 	}
-	b.WriteString("\n")
+	lines = append(lines, paintPanel("", inner))
 	for i, o := range req.Options {
 		label := o.Name
 		if label == "" {
 			label = o.OptionID
 		}
-		b.WriteString(stChoice.Render(fmt.Sprintf("%d. %s", i+1, label)) + "\n")
+		num := stPanelAccent.Render(fmt.Sprintf("%d. ", i+1))
+		lines = append(lines, paintPanel(num+stChoice.Render(truncateTo(label, max(inner-4, 6))), inner))
 	}
-	b.WriteString("\n" + stModalHint.Render("y allow once · a always · n deny"))
-	return stModalBox.Render(strings.TrimRight(b.String(), "\n"))
+	lines = append(lines, paintPanel("", inner))
+	lines = append(lines, paintPanel(stModalHint.Render("y allow once · a always · n deny"), inner))
+	return stModalBox.Render(strings.Join(lines, "\n"))
 }
 
 func (m *model) View() tea.View {
 	if m.width == 0 {
-		return tea.NewView("starting…")
+		v := tea.NewView("starting…")
+		v.BackgroundColor = colBg
+		return v
 	}
 	body := m.bodyLines()
 	modal := ""
@@ -1203,13 +1499,16 @@ func (m *model) View() tea.View {
 	if modal != "" {
 		body = m.overlay(body, modal)
 		if m.pick.open && len(m.perms) == 0 {
-			m.pick.listTop = m.overlayTop + 6
+			// Header (2) + overlayTop + box border/pad (2) + dialog header/scope/search/rule (4)
+			m.pick.listTop = m.bodyTop + m.overlayTop + 6
 		}
 	}
 	v := tea.NewView(m.headerView() + "\n" + body + "\n" + m.composerView() + "\n" + m.footerView())
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = "agytui"
+	v.BackgroundColor = colBg
+	v.ForegroundColor = colText
 	return v
 }
 
@@ -1219,22 +1518,19 @@ func (m *model) bodyLines() string {
 	m.focusKeys = ls.focus
 	lines := ls.lines
 	if len(lines) == 0 {
-		lines = m.splash(m.contentWidth())
-	}
-	for i := range lines {
-		lines[i] = ansi.Truncate(lines[i], m.width, "…")
+		lines = m.splash(m.contentWidth(), bh)
 	}
 	m.lineCount = len(lines)
 
-	max := len(lines) - bh
-	if max < 0 {
-		max = 0
+	maxScroll := len(lines) - bh
+	if maxScroll < 0 {
+		maxScroll = 0
 	}
 	if m.follow {
-		m.scroll = max
+		m.scroll = maxScroll
 	}
-	if m.scroll > max {
-		m.scroll = max
+	if m.scroll > maxScroll {
+		m.scroll = maxScroll
 	}
 	if m.scroll < 0 {
 		m.scroll = 0
@@ -1244,7 +1540,10 @@ func (m *model) bodyLines() string {
 	if end > len(lines) {
 		end = len(lines)
 	}
-	shown := lines[start:end]
+	shown := make([]string, 0, bh)
+	for _, l := range lines[start:end] {
+		shown = append(shown, paintCanvas(l, m.width))
+	}
 
 	// record the row under each visible line so a click can find it
 	m.screenKeys = m.screenKeys[:0]
@@ -1252,7 +1551,7 @@ func (m *model) bodyLines() string {
 		m.screenKeys = append(m.screenKeys, ls.keys[s:min(s+bh, len(ls.keys))]...)
 	}
 	for len(shown) < bh {
-		shown = append(shown, "")
+		shown = append(shown, paintCanvas("", m.width))
 		m.screenKeys = append(m.screenKeys, "")
 	}
 
@@ -1262,6 +1561,10 @@ func (m *model) bodyLines() string {
 func (m *model) overlay(body, modal string) string {
 	bh := m.bodyHeight()
 	bl := strings.Split(body, "\n")
+	for i := range bl {
+		bl[i] = dimBackdropLine(bl[i], m.width)
+	}
+
 	ml := strings.Split(modal, "\n")
 	mw := 0
 	for _, l := range ml {
@@ -1278,12 +1581,14 @@ func (m *model) overlay(body, modal string) string {
 	if left < 0 {
 		left = 0
 	}
+	leftPad := strings.Repeat(" ", left)
 	for i, l := range ml {
 		row := top + i
 		if row >= len(bl) {
 			break
 		}
-		bl[row] = ansi.Truncate(strings.Repeat(" ", left)+l, m.width, "")
+		rightPad := max(0, m.width-left-ansi.StringWidth(l))
+		bl[row] = canvasBgSeq + leftPad + l + canvasBgSeq + strings.Repeat(" ", rightPad) + "\x1b[0m"
 	}
 	return strings.Join(bl, "\n")
 }
@@ -1333,9 +1638,9 @@ const helpText = `built-in commands
 anything else starting with / is sent to the agent,
 so agy's own commands work: /plan /goal /compact /swarm /usage …
 keys
-  enter send · alt+enter newline · esc interrupt
+  enter send · shift+enter / alt+enter / ctrl+j / \+enter newline · esc interrupt
   tab walk tool rows · enter expand · ctrl+o all
-  up/down, pgup/pgdn, wheel  scroll
+  up/down (multiline cursor or scroll) · pgup/pgdn · wheel scroll
 sessions
-  ↑↓ move · enter open · ^f fork · ^n new
+  ↑↓ move · enter open · ^f fork · ^n new · ^r refresh
   tab include other folders · type to filter · esc close`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,12 +14,13 @@ import (
 	ansi "github.com/charmbracelet/x/ansi"
 )
 
-// Sessions: the picker, and attaching the transcript to a session that already
-// exists on the agent side. Loading replays the history as ordinary
-// session/update notifications, so the same block builder that draws a live
-// turn draws the old ones.
+// Sessions: instant cached picker, background prefetch, and attaching the
+// transcript to a session that already exists on the agent side. Loading
+// replays the history as ordinary session/update notifications, so the same
+// block builder that draws a live turn draws the old ones.
 
 type sessionsMsg struct {
+	scope    string // "cwd" or "all"
 	sessions []acp.SessionSummary
 	err      error
 }
@@ -32,18 +34,28 @@ type attachMsg struct {
 // attachSettledMsg arrives once the agent has stopped replaying history.
 type attachSettledMsg struct{ seq int }
 
+type sessionCache struct {
+	cwd         []acp.SessionSummary
+	cwdReady    bool
+	cwdFetching bool
+	all         []acp.SessionSummary
+	allReady    bool
+	allFetching bool
+}
+
 type picker struct {
-	open    bool
-	loading bool
-	err     string
-	all     []acp.SessionSummary
-	shown   []acp.SessionSummary
-	sel     int
-	top     int
-	filter  string
-	allCwds bool
-	listTop int // screen row of the first visible item, for clicks
-	rows    int
+	open       bool
+	loading    bool
+	refreshing bool
+	err        string
+	all        []acp.SessionSummary
+	shown      []acp.SessionSummary
+	sel        int
+	top        int
+	filter     string
+	allCwds    bool
+	listTop    int // screen row of the first visible item, for clicks
+	rows       int
 }
 
 const (
@@ -60,15 +72,119 @@ func debugf(format string, args ...any) {
 
 // ---------- commands ----------
 
-func listSessionsCmd(c *acp.Client) tea.Cmd {
+func listSessionsCmd(c *acp.Client, cwd string) tea.Cmd {
+	scope := "all"
+	params := map[string]any{}
+	if cwd != "" {
+		scope = "cwd"
+		params["cwd"] = cwd
+	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		var res acp.ListSessionsResult
-		err := c.Call(ctx, "session/list", map[string]any{}, &res)
-		debugf("session/list returned %d sessions err=%v", len(res.Sessions), err)
-		return sessionsMsg{sessions: res.Sessions, err: err}
+		err := c.Call(ctx, "session/list", params, &res)
+		debugf("session/list scope=%s returned %d sessions err=%v", scope, len(res.Sessions), err)
+		return sessionsMsg{scope: scope, sessions: res.Sessions, err: err}
 	}
+}
+
+func (m *model) prefetchSessions(scope string) tea.Cmd {
+	if m.c == nil {
+		return nil
+	}
+	if scope == "cwd" {
+		if m.scache.cwdFetching {
+			return nil
+		}
+		m.scache.cwdFetching = true
+		return listSessionsCmd(m.c, m.cwd)
+	}
+	if m.scache.allFetching {
+		return nil
+	}
+	m.scache.allFetching = true
+	return listSessionsCmd(m.c, "")
+}
+
+func sortSessions(list []acp.SessionSummary) []acp.SessionSummary {
+	out := make([]acp.SessionSummary, len(list))
+	copy(out, list)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out
+}
+
+func (m *model) applySessionsMsg(msg sessionsMsg) tea.Cmd {
+	if msg.scope == "cwd" {
+		m.scache.cwdFetching = false
+	} else {
+		m.scache.allFetching = false
+	}
+
+	if msg.err != nil {
+		if m.pick.open && len(m.pick.all) == 0 {
+			m.pick.loading = false
+			m.pick.refreshing = false
+			m.pick.err = msg.err.Error()
+		} else {
+			m.pick.refreshing = false
+		}
+		return nil
+	}
+
+	sorted := sortSessions(msg.sessions)
+	var nextCmd tea.Cmd
+
+	if msg.scope == "cwd" {
+		m.scache.cwd = sorted
+		m.scache.cwdReady = true
+		// Warm the all-folders cache silently after cwd finishes so Tab is instant too.
+		if !m.scache.allReady && !m.scache.allFetching {
+			nextCmd = m.prefetchSessions("all")
+		}
+	} else {
+		m.scache.all = sorted
+		m.scache.allReady = true
+		var inCwd []acp.SessionSummary
+		for _, s := range sorted {
+			if s.Cwd == m.cwd {
+				inCwd = append(inCwd, s)
+			}
+		}
+		m.scache.cwd = inCwd
+		m.scache.cwdReady = true
+	}
+
+	if m.pick.open {
+		m.pick.err = ""
+		m.syncPickerFromCache()
+		m.pickRefresh()
+	}
+	return nextCmd
+}
+
+func (m *model) syncPickerFromCache() {
+	if m.scache.allReady {
+		m.pick.all = m.scache.all
+		m.pick.loading = false
+		m.pick.refreshing = m.scache.allFetching || m.scache.cwdFetching
+		return
+	}
+	if m.scache.cwdReady {
+		m.pick.all = m.scache.cwd
+		if m.pick.allCwds {
+			m.pick.loading = m.scache.allFetching && len(m.pick.all) == 0
+			m.pick.refreshing = m.scache.allFetching
+		} else {
+			m.pick.loading = false
+			m.pick.refreshing = m.scache.cwdFetching
+		}
+		return
+	}
+	m.pick.loading = m.scache.cwdFetching || m.scache.allFetching
+	m.pick.refreshing = false
 }
 
 func attachCmd(c *acp.Client, cwd, id string, fork bool) tea.Cmd {
@@ -110,8 +226,27 @@ func (m *model) openSessions() tea.Cmd {
 	if m.attaching != "" {
 		return nil
 	}
-	m.pick = picker{open: true, loading: true}
-	return listSessionsCmd(m.c)
+	m.pick = picker{open: true}
+
+	// Instant path: render cached sessions immediately and refresh in background.
+	if m.scache.allReady || m.scache.cwdReady {
+		m.syncPickerFromCache()
+		m.pickRefresh()
+		refresh := m.prefetchSessions("cwd")
+		if refresh != nil {
+			m.pick.refreshing = true
+		}
+		return refresh
+	}
+
+	// Cold path (opened right after launch before startup prefetch finished).
+	m.pick.loading = true
+	var cmds []tea.Cmd
+	if cmd := m.prefetchSessions("cwd"); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	cmds = append(cmds, tick())
+	return tea.Batch(cmds...)
 }
 
 func (m *model) closePicker() {
@@ -126,7 +261,7 @@ func (m *model) pickRefresh() {
 		if !p.allCwds && s.Cwd != m.cwd {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(s.Title+" "+s.SessionID), q) {
+		if q != "" && !strings.Contains(strings.ToLower(s.Title+" "+s.SessionID+" "+s.Cwd), q) {
 			continue
 		}
 		out = append(out, s)
@@ -167,11 +302,10 @@ func (m *model) pickMove(d int) {
 	m.pickScrollTo()
 }
 
-// pickVisibleRows is how many session rows fit in the dialog. The box spends
-// nine lines on chrome (border, padding, heading, hint) and the rest is rows.
+// pickVisibleRows is how many session rows fit in the dialog.
 func (m *model) pickVisibleRows() int {
 	chrome := 10
-	if m.bodyHeight() < 13 {
+	if m.bodyHeight() < 14 {
 		chrome = 9
 	}
 	room := m.bodyHeight() - chrome
@@ -215,8 +349,16 @@ func (m *model) handlePickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "tab":
 		p.allCwds = !p.allCwds
+		var cmd tea.Cmd
+		if p.allCwds && !m.scache.allReady && m.c != nil {
+			cmd = m.prefetchSessions("all")
+			p.refreshing = true
+			if len(p.all) == 0 {
+				p.loading = true
+			}
+		}
 		m.pickRefresh()
-		return m, nil
+		return m, cmd
 	case "backspace":
 		if p.filter != "" {
 			r := []rune(p.filter)
@@ -228,6 +370,13 @@ func (m *model) handlePickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		p.filter = ""
 		m.pickRefresh()
 		return m, nil
+	case "ctrl+r":
+		scope := "cwd"
+		if p.allCwds {
+			scope = "all"
+		}
+		p.refreshing = true
+		return m, m.prefetchSessions(scope)
 	case "ctrl+n":
 		debugf("picker: new session")
 		m.closePicker()
@@ -256,8 +405,7 @@ func (m *model) handlePickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// pickClick opens the session under a mouse click. It returns false when the
-// click was not on a row.
+// pickClick selects the session under a mouse click. Returns false if outside rows.
 func (m *model) pickClick(y int) bool {
 	p := &m.pick
 	if !p.open || p.loading || len(p.shown) == 0 {
@@ -302,7 +450,7 @@ func (m *model) beginAttach(id string, fork bool) tea.Cmd {
 	m.replay = nil
 	m.input.Placeholder = ""
 	debugf("attach start %s fork=%v", id, fork)
-	return attachCmd(m.c, m.cwd, id, fork)
+	return tea.Batch(tick(), attachCmd(m.c, m.cwd, id, fork))
 }
 
 // newSession starts a fresh session and clears the transcript.
@@ -362,7 +510,7 @@ func (m *model) finishAttach() {
 	m.attachRes = nil
 	m.attachSeq = 0
 	m.follow = true
-	m.input.Placeholder = "Ask antigravity anything…  (/ for commands)"
+	m.input.Placeholder = defaultPlaceholder
 
 	verb := "resumed"
 	if m.attachFork {
@@ -374,69 +522,88 @@ func (m *model) finishAttach() {
 		verb, shortID(m.sessionID), turns, plural(turns, "turn", "turns"), m.cfgName("model")))
 }
 
-// ---------- picker view ----------
+// ---------- picker view (OpenCode DialogSelect style) ----------
 
 func (m *model) pickerView() string {
 	p := &m.pick
-	bw := min(max(m.width-6, 30), 86)
-	inner := bw - 4
+	bw := min(max(m.width-4, 24), 84)
+	frameW := stModalBox.GetHorizontalFrameSize()
+	inner := max(bw-frameW, 16)
 
-	var b strings.Builder
+	var lines []string
 
-	head := stBoldAcc.Render("sessions")
-	right := ""
+	// Header row: title left, status + esc right
+	head := stModalTitle.Render("Sessions")
+	right := stModalHint.Render("esc")
 	if p.loading {
-		right = stFaint.Render("loading…")
-	} else if len(p.all) > 0 {
-		right = stFaint.Render(fmt.Sprintf("%d of %d", len(p.shown), len(p.all)))
+		right = stPanelAccent.Render(spin()+" loading") + stPanelFaint.Render("  esc")
+	} else if p.refreshing {
+		right = stPanelFaint.Render("updating…  esc")
 	}
-	b.WriteString(spread(head, right, inner) + "\n")
+	lines = append(lines, paintPanel(spread(head, right, inner), inner))
 
-	where := m.cwd
+	// Scope + count row
+	where := shortPath(m.cwd, max(inner-16, 8))
 	if p.allCwds {
 		where = "all folders"
-	} else {
-		where = shortPath(where, inner-12)
 	}
-	b.WriteString(stFaint.Render(where) + "\n")
+	countTxt := ""
+	if !p.loading {
+		if len(p.all) > 0 {
+			countTxt = fmt.Sprintf("%d/%d", len(p.shown), len(p.all))
+		} else {
+			countTxt = "0"
+		}
+	}
+	scopeLine := spread(stPanelFaint.Render(where), stPanelFaint.Render(countTxt), inner)
+	lines = append(lines, paintPanel(scopeLine, inner))
+
+	// Search input line
+	var searchLine string
 	if p.filter != "" {
-		b.WriteString(stDim.Render("filter ") + stText.Render(p.filter) + "\n")
+		q := truncateTo(p.filter, max(inner-4, 6))
+		searchLine = stPanelAccent.Render("❯ ") + stPanelText.Render(q) + stPanelAccent.Render("█")
 	} else {
-		b.WriteString(stFaint.Render("type to filter") + "\n")
+		searchLine = stPanelAccent.Render("❯ ") + stPanelFaint.Render("Search sessions…")
 	}
+	lines = append(lines, paintPanel(searchLine, inner))
+
+	// Subtle hairline separator
+	lines = append(lines, paintPanel(stPanelRule.Render(strings.Repeat("─", inner)), inner))
 
 	rows := m.pickVisibleRows()
 	p.rows = rows
-	compact := m.bodyHeight() < 13
+	compact := m.bodyHeight() < 14
 
-	if p.err != "" {
-		b.WriteString("\n" + stRed.Render(truncateTo(p.err, inner)))
-	} else if p.loading {
-		b.WriteString("\n" + stDim.Render(spin()+" reading session list"))
-	} else if len(p.shown) == 0 {
+	// Session rows (starts right after the 4 header lines + 2 box top lines = offset 6)
+	switch {
+	case p.err != "":
+		lines = append(lines, paintPanel(stPanelRed.Render(truncateTo(p.err, inner)), inner))
+	case p.loading:
+		lines = append(lines, paintPanel(stPanelDim.Render(spin()+" loading sessions…"), inner))
+	case len(p.shown) == 0:
 		if p.filter != "" {
-			b.WriteString("\n" + stDim.Render("no session matches "+p.filter))
+			lines = append(lines, paintPanel(stPanelDim.Render(truncateTo("No matches for \""+p.filter+"\"", inner)), inner))
 		} else {
-			b.WriteString("\n" + stDim.Render("no sessions in this folder yet"))
+			lines = append(lines, paintPanel(stPanelDim.Render("No sessions in this folder yet"), inner))
 		}
-	} else {
+	default:
 		for i := 0; i < rows; i++ {
 			idx := p.top + i
 			if idx >= len(p.shown) {
 				break
 			}
-			b.WriteString("\n" + m.pickRow(p.shown[idx], idx == p.sel, inner))
+			lines = append(lines, m.pickRow(p.shown[idx], idx == p.sel, inner))
 		}
 	}
 
-	hint := pickHint(inner, p.allCwds, len(p.all) > 0)
-	if compact {
-		b.WriteString("\n" + stModalHint.Render(hint))
-	} else {
-		b.WriteString("\n\n" + stModalHint.Render(hint))
+	if !compact {
+		lines = append(lines, paintPanel(stPanelRule.Render(strings.Repeat("─", inner)), inner))
 	}
+	hint := pickHint(inner, p.allCwds, len(p.all) > 0 || m.scache.allReady)
+	lines = append(lines, paintPanel(stModalHint.Render(hint), inner))
 
-	return stModalBox.Render(strings.TrimRight(b.String(), "\n"))
+	return stModalBox.Render(strings.Join(lines, "\n"))
 }
 
 // pickHint is the longest hint line that fits the dialog.
@@ -445,14 +612,11 @@ func pickHint(width int, allCwds, haveAll bool) string {
 	if allCwds {
 		folder = "tab this folder"
 	}
+	full := "↑↓ move · enter open · ^f fork · ^n new · " + folder
 	if !haveAll && !allCwds {
-		folder = ""
+		full = "↑↓ move · enter open · ^f fork · ^n new · tab all"
 	}
-	full := "↑↓ move · enter open · ^f fork · ^n new · esc close"
-	if folder != "" {
-		full = "↑↓ move · enter open · ^f fork · ^n new · " + folder + " · esc close"
-	}
-	for _, h := range []string{full, "↑↓ move · enter open · ^f fork · ^n new · esc", "↑↓ · enter open · ^f fork · ^n new", "↑↓ · enter · ^f · ^n · esc"} {
+	for _, h := range []string{full, "↑↓ move · enter open · ^f fork · ^n new · tab", "↑↓ · enter open · ^f fork · ^n new", "↑↓ · enter · ^f · ^n · esc"} {
 		if ansi.StringWidth(h) <= width {
 			return h
 		}
@@ -469,24 +633,50 @@ func (m *model) pickRow(s acp.SessionSummary, selected bool, width int) string {
 	if s.Cwd != m.cwd {
 		meta = "↪ " + meta
 	}
-	room := width - ansi.StringWidth(meta) - 4
-	if room < 8 {
-		room = 8
+	prefix := "  "
+	if s.SessionID == m.sessionID {
+		prefix = "● "
+	}
+	if selected {
+		prefix = "❯ "
+	}
+	metaW := ansi.StringWidth(meta)
+	room := width - metaW - 4
+	if room < 6 {
+		room = 6
 	}
 	title = truncateTo(title, room)
+
 	if selected {
-		line := "❯ " + title
-		pad := width - ansi.StringWidth(line) - ansi.StringWidth(meta) - 1
+		left := " " + prefix + title
+		pad := width - ansi.StringWidth(left) - metaW - 1
 		if pad < 1 {
 			pad = 1
 		}
-		return stSelected.Render(line + strings.Repeat(" ", pad) + meta)
+		row := left + strings.Repeat(" ", pad) + meta + " "
+		if ansi.StringWidth(row) > width {
+			row = ansi.Truncate(row, width, "…")
+		}
+		if rw := ansi.StringWidth(row); rw < width {
+			row += strings.Repeat(" ", width-rw)
+		}
+		return stSelected.Render(row)
 	}
-	gap := width - 2 - ansi.StringWidth(title) - ansi.StringWidth(meta)
-	if gap < 1 {
-		gap = 1
+
+	leftStyle := stPanelText
+	if s.SessionID != m.sessionID {
+		leftStyle = stPanelDim
 	}
-	return stDim.Render("  "+title) + strings.Repeat(" ", gap) + stFaint.Render(meta)
+	dot := stPanelFaint.Render(prefix)
+	if s.SessionID == m.sessionID {
+		dot = stPanelAccent.Render("● ")
+	}
+	left := " " + dot + leftStyle.Render(title)
+	pad := width - ansi.StringWidth(left) - metaW - 1
+	if pad < 1 {
+		pad = 1
+	}
+	return paintPanel(left+strings.Repeat(" ", pad)+stPanelFaint.Render(meta)+" ", width)
 }
 
 // ---------- helpers ----------
@@ -509,15 +699,18 @@ func relTime(t time.Time) string {
 	return t.Local().Format("Jan 2")
 }
 
-func shortPath(p string, max int) string {
-	if ansi.StringWidth(p) <= max || max < 8 {
+func shortPath(p string, maxW int) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(p, home) {
+		p = "~" + strings.TrimPrefix(p, home)
+	}
+	if ansi.StringWidth(p) <= maxW || maxW < 8 {
 		return p
 	}
 	r := []rune(p)
-	if len(r) <= max {
+	if len(r) <= maxW {
 		return p
 	}
-	return "…" + string(r[len(r)-max+1:])
+	return "…" + string(r[len(r)-maxW+1:])
 }
 
 func truncateTo(s string, width int) string {
