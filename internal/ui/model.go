@@ -515,7 +515,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"sessions", "new", "fork", "model", "mode", "effort", "context", "clear", "help", "quit"} {
+	for _, n := range []string{"resume", "new", "fork", "model", "mode", "effort", "context", "clear", "help", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -538,7 +538,7 @@ func isBuiltInSlash(cmd string) bool {
 
 func (m *model) commandDesc(cmd string) string {
 	switch cmd {
-	case "/sessions":
+	case "/resume", "/sessions":
 		return "resume or switch session"
 	case "/new":
 		return "start a fresh session"
@@ -1293,11 +1293,11 @@ func (m *model) splash(w, bh int) []string {
 	blockLines = append(blockLines, leftPad+rail+paintPanel("", cardW))
 	blockLines = append(blockLines, "")
 
-	hints := stFaint.Render("/sessions") + stDim.Render(" resume  ·  ") +
+	hints := stFaint.Render("/resume") + stDim.Render(" sessions  ·  ") +
 		stFaint.Render("/model") + stDim.Render(" switch  ·  ") +
 		stFaint.Render("/help") + stDim.Render(" commands")
 	if m.width < 52 {
-		hints = stFaint.Render("/sessions · /model · /help")
+		hints = stFaint.Render("/resume · /model · /help")
 	}
 	blockLines = append(blockLines, centerLine(hints, m.width))
 
@@ -1502,7 +1502,7 @@ func (m *model) footerView() string {
 	case m.busy:
 		hints = []string{"esc interrupt · ctrl+o tools · ↑↓ scroll", "esc stop"}
 	default:
-		hints = []string{"/sessions resume · /model switch · /effort level · /help", "/sessions · /model · /help", "/help"}
+		hints = []string{"/resume sessions · /model switch · /effort level · /help", "/resume · /model · /help", "/help"}
 	}
 
 	var leftRaw, leftStyled string
@@ -1716,12 +1716,11 @@ func shortID(id string) string {
 }
 
 const helpText = `built-in commands
-  /sessions        list past sessions in this folder
-  /resume [id]     open a session (picker when no id)
+  /resume [id]     list or open a past session
   /fork [id]       branch a session into a new one
   /model [name]    switch model
   /mode [name]     default · accept-edits · auto · plan
-  /effort [level]  low · medium · high
+  /effort [level]  low · medium · high · xhigh
   /context         show context usage
   /new             start a fresh session
   /clear           clear the screen

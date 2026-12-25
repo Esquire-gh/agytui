@@ -26,14 +26,14 @@ agytui
 | `ctrl+c` | quit |
 | `/` | command menu |
 
-Built-in commands: `/sessions`, `/resume`, `/fork`, `/model`, `/mode`,
-`/effort`, `/context`, `/new`, `/clear`, `/help`, `/quit`. Any other slash
-command is sent to the agent, so its own commands work too (`/plan`, `/goal`,
-`/compact`, `/swarm`, `/usage`, …).
+Built-in commands: `/resume`, `/fork`, `/model`, `/mode`, `/effort`,
+`/context`, `/new`, `/clear`, `/help`, `/quit`. Any other slash command is sent
+to the agent, so its own commands work too (`/plan`, `/goal`, `/compact`,
+`/swarm`, `/usage`, …).
 
 ## Sessions
 
-`/sessions` lists the sessions `agy` already has for this folder, newest first.
+`/resume` lists the sessions `agy` already has for this folder, newest first.
 Arrow keys move, `enter` opens, `ctrl+f` forks the highlighted one into a new
 session, `ctrl+n` starts a fresh one, `tab` includes every folder, and typing
 filters by title. Clicking a row opens it too.
