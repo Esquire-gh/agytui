@@ -19,7 +19,7 @@ func fakeModel(t *testing.T) *model {
 
 func newFakeModel() *model {
 	ev := make(chan Event, 16)
-	sess := acp.NewSessionResult{
+	sess := acp.SessionResult{
 		SessionID: "a8bc1ccf-1234-5678-9abc-def012345678",
 		Modes: &acp.Modes{
 			CurrentModeID:  "default",
@@ -73,7 +73,7 @@ func TestPreviewStreamingTurn(t *testing.T) {
 // TestFitsEveryWidth guards the layout at the sizes people actually use,
 // including a narrow split pane.
 func TestFitsEveryWidth(t *testing.T) {
-	for _, w := range []int{40, 60, 80, 100, 140} {
+	for _, w := range []int{28, 40, 60, 80, 100, 140} {
 		for _, h := range []int{20, 32, 50} {
 			m := streamingFixture()
 			m.width, m.height = w, h

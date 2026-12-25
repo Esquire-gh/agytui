@@ -133,11 +133,42 @@ type ConfigOption struct {
 	Options      []ConfigChoice `json:"options"`
 }
 
-// NewSessionResult is the result of session/new.
-type NewSessionResult struct {
+// SessionResult is what session/new, session/load, session/resume and
+// session/fork all return.
+type SessionResult struct {
 	SessionID     string         `json:"sessionId"`
 	Modes         *Modes         `json:"modes,omitempty"`
 	ConfigOptions []ConfigOption `json:"configOptions,omitempty"`
+	Meta          SessionMeta    `json:"_meta,omitempty"`
+}
+
+// SessionMeta is the agent's own annotation on a session. agy puts the
+// account tier here.
+type SessionMeta struct {
+	Antigravity struct {
+		Tier struct {
+			Name       string `json:"name"`
+			ID         string `json:"id"`
+			UpgradeURI string `json:"upgradeUri"`
+		} `json:"tier"`
+	} `json:"antigravity"`
+}
+
+// Tier returns the account tier name, such as "Google AI Ultra".
+func (r SessionResult) Tier() string { return r.Meta.Antigravity.Tier.Name }
+
+// SessionSummary is one entry of session/list.
+type SessionSummary struct {
+	SessionID string    `json:"sessionId"`
+	Cwd       string    `json:"cwd"`
+	Title     string    `json:"title,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// ListSessionsResult is the result of session/list.
+type ListSessionsResult struct {
+	Sessions   []SessionSummary `json:"sessions"`
+	NextCursor string           `json:"nextCursor,omitempty"`
 }
 
 // PermissionOption is one choice in a permission request.

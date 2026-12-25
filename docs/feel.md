@@ -103,9 +103,21 @@ idle.
 
 **Done:** each turn closes with `antigravity · Gemini Neon · 12.4s` in faint text.
 
+## 9. Sessions are a dialog over the transcript, not a screen
+
+OpenCode's session list is one centred panel: a title row with the count, the
+folder, a filter line, rows of `title … relative time · id`, one row
+highlighted, a hint line at the bottom. Choosing a row replaces the transcript;
+it does not navigate to a separate page, so the composer never goes away.
+
+**Done:** `/sessions` opens the same shape. `session/list` gives the titles and
+times, `session/load` replays the history, and the replay runs through the
+normal block builder, so an old turn folds, diffs and reads exactly like a live
+one. `/fork` branches it, `-continue` and `-resume` open one at startup.
+
 ## What we deliberately did not copy
 
 - OpenTUI's native markdown renderer and image/terminal panes: we render with
   glamour and keep the agent's own tools.
-- The full session sidebar, tabs, dialogs and command palette: later phases.
+- Tabs, transcript export, themes and images: later phases.
 - Multi-agent colour coding: `agy` runs one agent per session.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -39,7 +40,7 @@ type configDoneMsg struct {
 }
 
 type newSessionMsg struct {
-	res acp.NewSessionResult
+	res acp.SessionResult
 	err error
 }
 
@@ -64,6 +65,7 @@ type model struct {
 	screenKeys []string
 	bodyTop    int
 	lineCount  int
+	overlayTop int
 
 	input  textarea.Model
 	prompt []string
@@ -71,10 +73,22 @@ type model struct {
 
 	// session
 	sessionID string
+	title     string
 	modes     []acp.Mode
 	mode      string
 	cfg       []acp.ConfigOption
 	commands  []acp.Command
+	tier      string
+
+	// sessions
+	pick picker
+
+	// attaching captures the history the agent replays during session/load
+	attaching  string
+	attachSeq  int
+	attachRes  *acp.SessionResult
+	attachFork bool
+	replay     []acp.Update
 
 	// telemetry
 	used, size int
@@ -86,8 +100,22 @@ type model struct {
 	perms []acp.PermissionRequest
 }
 
+// Option adjusts the model at construction.
+type Option func(*model)
+
+// Resumed installs a session that was loaded before the program started,
+// together with the history the agent replayed for it.
+func Resumed(res acp.SessionResult, replay []acp.Update) Option {
+	return func(m *model) {
+		m.attaching = res.SessionID
+		m.attachRes = &res
+		m.replay = replay
+		m.finishAttach()
+	}
+}
+
 // New builds the TUI model for an initialized ACP session.
-func New(c *acp.Client, ev chan Event, sess acp.NewSessionResult, cwd string) *model {
+func New(c *acp.Client, ev chan Event, sess acp.SessionResult, cwd string, opts ...Option) *model {
 	ta := textarea.New()
 	ta.Placeholder = "Ask antigravity anything…  (/ for commands)"
 	ta.ShowLineNumbers = false
@@ -124,7 +152,13 @@ func New(c *acp.Client, ev chan Event, sess acp.NewSessionResult, cwd string) *m
 		m.modes = sess.Modes.AvailableModes
 		m.mode = sess.Modes.CurrentModeID
 	}
+	if t := sess.Tier(); t != "" {
+		m.tier = t
+	}
 	m.refreshConfigValues()
+	for _, opt := range opts {
+		opt(m)
+	}
 	return m
 }
 
@@ -181,6 +215,10 @@ func (m *model) submit(text string) tea.Cmd {
 	if text == "" {
 		return nil
 	}
+	if m.attaching != "" {
+		m.notice("still opening a session")
+		return nil
+	}
 	if handled, cmd := m.slash(text); handled {
 		return cmd
 	}
@@ -200,10 +238,12 @@ func (m *model) submit(text string) tea.Cmd {
 	return tea.Batch(tick(), func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
+		debugf("prompt start sid=%s", sid)
 		err := c.Call(ctx, "session/prompt", map[string]any{
 			"sessionId": sid,
 			"prompt":    []map[string]any{{"type": "text", "text": text}},
 		}, nil)
+		debugf("prompt done err=%v", err)
 		return turnDoneMsg{started: start, err: err}
 	})
 }
@@ -238,19 +278,18 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 			return true, nil
 		}
 		return true, m.setConfig(id, arg)
-	case "/new":
-		c := m.c
-		cwd := m.cwd
-		return true, func() tea.Msg {
-			var res acp.NewSessionResult
-			err := c.Call(context.Background(), "session/new", map[string]any{
-				"cwd": cwd, "mcpServers": []any{},
-			}, &res)
-			if err == nil && res.SessionID == "" {
-				err = fmt.Errorf("session/new returned no session id")
-			}
-			return newSessionMsg{res: res, err: err}
+	case "/sessions", "/resume":
+		if arg != "" {
+			return true, m.beginAttach(arg, false)
 		}
+		return true, m.openSessions()
+	case "/fork":
+		if arg != "" {
+			return true, m.beginAttach(arg, true)
+		}
+		return true, m.beginAttach(m.sessionID, true)
+	case "/new":
+		return true, m.newSession()
 	case "/context":
 		m.notice(fmt.Sprintf("context  %s / %s", fmtTokens(m.used), fmtTokens(m.size)))
 		return true, nil
@@ -392,7 +431,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"help", "model", "mode", "effort", "context", "new", "clear", "quit"} {
+	for _, n := range []string{"help", "sessions", "fork", "model", "mode", "effort", "context", "new", "clear", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -460,11 +499,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case newSessionMsg:
+		m.attaching = ""
+		m.replay = nil
+		m.attachRes = nil
 		if msg.err != nil {
 			m.notice("new session failed: " + msg.err.Error())
 			return m, nil
 		}
 		m.sessionID = msg.res.SessionID
+		m.title = ""
 		if msg.res.Modes != nil {
 			m.modes = msg.res.Modes.AvailableModes
 			m.mode = msg.res.Modes.CurrentModeID
@@ -474,13 +517,61 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.blocks = nil
 		m.groups = map[string]bool{}
+		m.used, m.size = 0, 0
+		m.cost = ""
 		m.notice("started a new session " + shortID(m.sessionID))
+		return m, nil
+
+	case sessionsMsg:
+		m.pick.loading = false
+		if msg.err != nil {
+			m.pick.err = msg.err.Error()
+			m.pick.all = nil
+			m.pick.shown = nil
+			return m, nil
+		}
+		m.pick.err = ""
+		m.pick.all = msg.sessions
+		sort.SliceStable(m.pick.all, func(i, j int) bool {
+			return m.pick.all[i].UpdatedAt.After(m.pick.all[j].UpdatedAt)
+		})
+		m.pickRefresh()
+		return m, nil
+
+	case attachMsg:
+		if msg.err != nil {
+			m.attaching = ""
+			m.replay = nil
+			m.attachRes = nil
+			m.notice("could not open session: " + msg.err.Error())
+			return m, nil
+		}
+		m.attachRes = &msg.res
+		if msg.target != "" {
+			m.attaching = msg.target
+		}
+		m.attachSeq++
+		return m, settleAttach(m.attachSeq)
+
+	case attachSettledMsg:
+		if m.attaching == "" || m.attachRes == nil || msg.seq != m.attachSeq {
+			return m, nil
+		}
+		m.finishAttach()
 		return m, nil
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 
 	case tea.MouseWheelMsg:
+		if m.pick.open {
+			if msg.Button == tea.MouseWheelUp {
+				m.pickWheel(-1)
+			} else {
+				m.pickWheel(1)
+			}
+			return m, nil
+		}
 		switch msg.Button {
 		case tea.MouseWheelUp:
 			m.follow = false
@@ -496,23 +587,37 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseClickMsg:
 		if msg.Button == tea.MouseLeft {
-			m.handleClick(msg.Y)
+			return m, m.handleClick(msg.Y)
 		}
 		return m, nil
 	}
 	return m, nil
 }
 
-func (m *model) handleClick(y int) {
+// handleClick toggles the row under the pointer, or opens a session in the picker.
+func (m *model) handleClick(y int) tea.Cmd {
+	if len(m.perms) > 0 {
+		return nil
+	}
+	if m.pick.open {
+		if !m.pickClick(y) {
+			return nil
+		}
+		if s := m.pickSel(); s != nil {
+			return m.beginAttach(s.SessionID, false)
+		}
+		return nil
+	}
 	row := y - m.bodyTop
 	if row < 0 || row >= len(m.screenKeys) {
-		return
+		return nil
 	}
 	key := m.screenKeys[row]
 	if key == "" {
-		return
+		return nil
 	}
 	m.toggle(key)
+	return nil
 }
 
 func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -521,6 +626,11 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// permission modal captures everything
 	if len(m.perms) > 0 {
 		return m.handlePermKey(k)
+	}
+
+	// the session picker captures everything while it is open
+	if m.pick.open {
+		return m.handlePickKey(msg)
 	}
 
 	// focus mode walks the collapsible rows
@@ -571,7 +681,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.prompt = nil
-		if m.busy {
+		if m.busy || m.attaching != "" {
 			return m, nil
 		}
 		return m, m.submitInput()
@@ -674,7 +784,7 @@ func (m *model) handlePermKey(k string) (tea.Model, tea.Cmd) {
 
 func (m *model) finalizeText() {
 	for _, b := range m.blocks {
-		if b.kind == bkText || b.kind == bkThought {
+		if b.kind == bkText || b.kind == bkThought || b.kind == bkUser {
 			b.streaming = false
 		}
 		if b.kind == bkTool && (b.status == "in_progress" || b.status == "pending") {
@@ -696,7 +806,27 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 		return cmds
 	}
 	u := *e.Update
+	debugf("update %s", u.SessionUpdate)
+	if m.attaching != "" {
+		// session/load replays the history as normal updates; hold them until
+		// the agent stops talking, then draw them in one pass.
+		m.replay = append(m.replay, u)
+		m.attachSeq++
+		cmds = append(cmds, settleAttach(m.attachSeq))
+		return cmds
+	}
+	m.applyUpdate(u)
+	return cmds
+}
+
+// applyUpdate folds one session/update into the transcript.
+func (m *model) applyUpdate(u acp.Update) {
 	switch u.SessionUpdate {
+	case "user_message_chunk":
+		if t := u.Text(); t != "" {
+			b := m.textBlock(bkUser)
+			b.text += t
+		}
 	case "agent_message_chunk":
 		if t := u.Text(); t != "" {
 			b := m.textBlock(bkText)
@@ -750,6 +880,10 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 		for _, e := range u.Entries {
 			p.entries = append(p.entries, &planEntry{content: e.Content, status: e.Status, priority: e.Priority})
 		}
+	case "session_info_update":
+		if u.Title != "" {
+			m.title = u.Title
+		}
 	case "available_commands_update":
 		m.commands = u.Commands
 	case "current_mode_update":
@@ -767,7 +901,6 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 			m.cost = fmt.Sprintf("%.2f %s", u.Cost.Amount, u.Cost.Currency)
 		}
 	}
-	return cmds
 }
 
 func (m *model) textBlock(kind blockKind) *block {
@@ -902,28 +1035,37 @@ func (m *model) splash(w int) []string {
 	b.WriteString(stBoldAcc.Render("agytui") + stFaint.Render("  ·  antigravity over ACP") + "\n\n")
 	b.WriteString(stDim.Render("model   ") + stText.Render(m.cfgName("model")) + "\n")
 	b.WriteString(stDim.Render("mode    ") + stText.Render(m.mode) + "\n")
-	b.WriteString(stDim.Render("effort  ") + stText.Render(m.cfgValue("thought_level")) + "\n\n")
-	b.WriteString(stFaint.Render("type a message · / for commands · tab to walk tool rows") + "\n")
+	b.WriteString(stDim.Render("effort  ") + stText.Render(m.cfgValue("thought_level")) + "\n")
+	if m.tier != "" {
+		b.WriteString(stDim.Render("account ") + stText.Render(m.tier) + "\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(stFaint.Render("type a message · / for commands · /sessions to resume") + "\n")
 	return indentLines(strings.Split(b.String(), "\n"))
 }
 
 func (m *model) headerView() string {
 	w := m.width
-	left := stBoldAcc.Render("agytui") + stFaint.Render(" · ") + stFaint.Render(shortID(m.sessionID))
+	name := m.title
+	if name == "" {
+		name = shortID(m.sessionID)
+	}
 
 	status := stFaint.Render("ready")
 	if m.busy {
 		status = shimmer("working", stAccent.Render, stBoldText.Render)
 	}
+	if m.attaching != "" {
+		status = shimmer("opening", stAccent.Render, stBoldText.Render)
+	}
 	right := status + " "
 
+	room := max(w-ansi.StringWidth(right)-12, 6)
+	left := stBoldAcc.Render("agytui") + stFaint.Render(" · ") + stText.Render(truncateTo(name, room))
 	line1 := spread(left, right, w)
 
-	cwd := m.cwd
-	if len(cwd) > 60 {
-		cwd = "…" + cwd[len(cwd)-59:]
-	}
-	line2 := stFaint.Render(cwd)
+	cwdTxt := stFaint.Render(shortPath(m.cwd, max(w-12, 8)))
+	line2 := ansi.Truncate(spread(cwdTxt, stFaint.Render(shortID(m.sessionID)), w), w, "")
 	return line1 + "\n" + line2
 }
 
@@ -985,11 +1127,15 @@ func (m *model) footerView() string {
 		parts = append(parts, stFaint.Render(m.cost))
 	}
 
-	hints := []string{"tab or click to expand · ctrl+o all · esc stop", "tab expand · ctrl+o all", "ctrl+o"}
+	hints := []string{"tab or click to expand · ctrl+o all · /sessions resume · esc stop", "tab expand · ctrl+o all · /sessions", "ctrl+o"}
 	if m.focusMode {
 		hints = []string{"↑↓ move · enter expand · esc done", "enter · esc"}
 	} else if len(m.perms) > 0 {
 		hints = []string{"1-9 choose · y allow · a always · n deny", "y allow · n deny"}
+	} else if m.pick.open {
+		hints = []string{"enter open · f fork · esc close", "enter · esc"}
+	} else if m.attaching != "" {
+		hints = []string{"opening session…", "opening…"}
 	} else if m.busy {
 		hints = []string{"esc to interrupt", "esc stop"}
 	}
@@ -1013,8 +1159,11 @@ func (m *model) footerView() string {
 		left = ansi.Truncate(left, max(room, 0), "…")
 	}
 	hintStyle := stFaint.Render(hint)
-	if m.focusMode {
+	if m.focusMode || m.pick.open {
 		hintStyle = stAccent.Render(hint)
+	}
+	if m.attaching != "" {
+		hintStyle = stAccent.Render(shimmer(hint, stAccent.Render, stBoldText.Render))
 	}
 	return ansi.Truncate(spread(left, hintStyle+" ", w), w, "")
 }
@@ -1044,8 +1193,18 @@ func (m *model) View() tea.View {
 		return tea.NewView("starting…")
 	}
 	body := m.bodyLines()
-	if len(m.perms) > 0 {
-		body = m.overlay(body, m.permView())
+	modal := ""
+	switch {
+	case len(m.perms) > 0:
+		modal = m.permView()
+	case m.pick.open:
+		modal = m.pickerView()
+	}
+	if modal != "" {
+		body = m.overlay(body, modal)
+		if m.pick.open && len(m.perms) == 0 {
+			m.pick.listTop = m.overlayTop + 6
+		}
 	}
 	v := tea.NewView(m.headerView() + "\n" + body + "\n" + m.composerView() + "\n" + m.footerView())
 	v.AltScreen = true
@@ -1114,6 +1273,7 @@ func (m *model) overlay(body, modal string) string {
 	if top < 0 {
 		top = 0
 	}
+	m.overlayTop = top
 	left := (m.width - mw) / 2
 	if left < 0 {
 		left = 0
@@ -1123,7 +1283,7 @@ func (m *model) overlay(body, modal string) string {
 		if row >= len(bl) {
 			break
 		}
-		bl[row] = strings.Repeat(" ", left) + l
+		bl[row] = ansi.Truncate(strings.Repeat(" ", left)+l, m.width, "")
 	}
 	return strings.Join(bl, "\n")
 }
@@ -1158,6 +1318,9 @@ func shortID(id string) string {
 }
 
 const helpText = `built-in commands
+  /sessions        list past sessions in this folder
+  /resume [id]     open a session (picker when no id)
+  /fork [id]       branch a session into a new one
   /model [name]    switch model
   /mode [name]     default · accept-edits · auto · plan
   /effort [level]  low · medium · high
@@ -1172,4 +1335,7 @@ so agy's own commands work: /plan /goal /compact /swarm /usage …
 keys
   enter send · alt+enter newline · esc interrupt
   tab walk tool rows · enter expand · ctrl+o all
-  up/down, pgup/pgdn, wheel  scroll`
+  up/down, pgup/pgdn, wheel  scroll
+sessions
+  ↑↓ move · enter open · ^f fork · ^n new
+  tab include other folders · type to filter · esc close`

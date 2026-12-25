@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"agytui/internal/acp"
 	"agytui/internal/ui"
@@ -16,11 +18,69 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
+// replayGate holds the history an agent replays during session/load, so a
+// session opened at startup arrives as one transcript instead of streaming
+// into the event loop before the program exists.
+type replayGate struct {
+	mu      sync.Mutex
+	on      bool
+	updates []acp.Update
+}
+
+func (g *replayGate) capture(u acp.Update) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.on {
+		return false
+	}
+	g.updates = append(g.updates, u)
+	return true
+}
+
+func (g *replayGate) start() {
+	g.mu.Lock()
+	g.on = true
+	g.updates = nil
+	g.mu.Unlock()
+}
+
+func (g *replayGate) count() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.updates)
+}
+
+// wait stops capturing once the agent has been quiet for settle, and returns
+// everything it replayed.
+func (g *replayGate) wait(limit, settle time.Duration) []acp.Update {
+	deadline := time.Now().Add(limit)
+	last := -1
+	stable := time.Now()
+	for time.Now().Before(deadline) {
+		n := g.count()
+		if n != last {
+			last = n
+			stable = time.Now()
+		} else if time.Since(stable) >= settle {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.on = false
+	return g.updates
+}
+
 func main() {
 	var agent string
 	var cwd string
+	var resume string
+	var cont bool
 	flag.StringVar(&agent, "agent", "agy acp", "agent command to spawn")
 	flag.StringVar(&cwd, "cwd", "", "working directory for the session (default: current directory)")
+	flag.StringVar(&resume, "resume", "", "open an existing session by id")
+	flag.BoolVar(&cont, "continue", false, "open the most recent session for this folder")
 	flag.Parse()
 
 	if cwd == "" {
@@ -34,9 +94,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	gate := &replayGate{}
 	events := make(chan ui.Event, 512)
 	client, err := acp.Start(ctx, strings.Fields(agent), acp.Handlers{
 		Update: func(u acp.Update) {
+			if gate.capture(u) {
+				return
+			}
 			events <- ui.Event{Update: &u}
 		},
 		Permission: func(p acp.PermissionRequest) {
@@ -68,17 +132,76 @@ func main() {
 		fail("initialize failed: %v", err)
 	}
 
-	var sess acp.NewSessionResult
-	if err := client.Call(ctx, "session/new", map[string]any{
-		"cwd": cwd, "mcpServers": []any{},
-	}, &sess); err != nil {
-		fail("session/new failed: %v", err)
+	if resume == "" && cont {
+		resume = mostRecentSession(ctx, client, cwd)
 	}
 
-	model := ui.New(client, events, sess, cwd)
+	var (
+		sess   acp.SessionResult
+		opts   []ui.Option
+		replay []acp.Update
+	)
+	if resume != "" {
+		gate.start()
+		err := client.Call(ctx, "session/load", map[string]any{
+			"sessionId": resume, "cwd": cwd, "mcpServers": []any{},
+		}, &sess)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "agytui: could not open %s: %v\n", resume, err)
+			fmt.Fprintln(os.Stderr, "agytui: starting a new session instead")
+			gate.wait(time.Second, 100*time.Millisecond)
+			resume = ""
+		} else {
+			replay = gate.wait(20*time.Second, 250*time.Millisecond)
+			replay = append(replay, drain(events)...)
+		}
+	}
+
+	if resume == "" {
+		if err := client.Call(ctx, "session/new", map[string]any{
+			"cwd": cwd, "mcpServers": []any{},
+		}, &sess); err != nil {
+			fail("session/new failed: %v", err)
+		}
+	} else {
+		opts = append(opts, ui.Resumed(sess, replay))
+	}
+
+	model := ui.New(client, events, sess, cwd, opts...)
 	p := tea.NewProgram(model, tea.WithContext(ctx))
 	if _, err := p.Run(); err != nil {
 		fail("%v", err)
+	}
+}
+
+// mostRecentSession finds the newest session recorded for this folder.
+func mostRecentSession(ctx context.Context, c *acp.Client, cwd string) string {
+	var res acp.ListSessionsResult
+	if err := c.Call(ctx, "session/list", map[string]any{}, &res); err != nil {
+		fmt.Fprintf(os.Stderr, "agytui: could not list sessions: %v\n", err)
+		return ""
+	}
+	for _, s := range res.Sessions {
+		if s.Cwd == cwd {
+			return s.SessionID
+		}
+	}
+	return ""
+}
+
+// drain empties the event channel without blocking. Updates caught here are
+// history that arrived after the settle window, not new work.
+func drain(ch chan ui.Event) []acp.Update {
+	var out []acp.Update
+	for {
+		select {
+		case e := <-ch:
+			if e.Update != nil {
+				out = append(out, *e.Update)
+			}
+		default:
+			return out
+		}
 	}
 }
 
