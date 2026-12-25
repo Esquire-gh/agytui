@@ -1,0 +1,192 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+
+	"agytui/internal/acp"
+
+	tea "charm.land/bubbletea/v2"
+	ansi "github.com/charmbracelet/x/ansi"
+)
+
+func newModelWithConfigs() *model {
+	m := newFakeModel()
+	m.cfg = []acp.ConfigOption{
+		{
+			ID:           "model",
+			Name:         "Model",
+			CurrentValue: "gemini-4-neon",
+			Options: []acp.ConfigChoice{
+				{Value: "gemini-4-neon", Name: "Gemini Neon"},
+				{Value: "gemini-4-carbon", Name: "Gemini Carbon"},
+				{Value: "claude-opus-5-5", Name: "Claude Opus 5.5"},
+				{Value: "claude-sonnet-5-5", Name: "Claude Sonnet 5.5"},
+			},
+		},
+		{
+			ID:           "thought_level",
+			Name:         "Thinking Level",
+			CurrentValue: "high",
+			Options: []acp.ConfigChoice{
+				{Value: "low", Name: "Low"},
+				{Value: "medium", Name: "Medium"},
+				{Value: "high", Name: "High"},
+				{Value: "xhigh", Name: "Extra"},
+			},
+		},
+		{
+			ID:           "mode",
+			Name:         "Mode",
+			CurrentValue: "default",
+			Options: []acp.ConfigChoice{
+				{Value: "default", Name: "Default", Description: "Ask before edits and commands."},
+				{Value: "accept-edits", Name: "Accept edits", Description: "Approve file edits without asking."},
+				{Value: "auto", Name: "Auto", Description: "Approve edits and safe commands."},
+				{Value: "plan", Name: "Plan", Description: "Plan carefully before executing."},
+			},
+		},
+	}
+	m.refreshConfigValues()
+	return m
+}
+
+func TestOptionPickerModelEffortModeNavigationAndFilter(t *testing.T) {
+	m := newModelWithConfigs()
+
+	// Typing /effort and pressing Enter opens the Thinking Level modal
+	// with the current option ("high", index 2) pre-selected.
+	typeText(m, "/effort")
+	sendKey(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.optPick.open || m.optPick.id != "thought_level" {
+		t.Fatalf("expected thought_level picker open, got open=%v id=%q", m.optPick.open, m.optPick.id)
+	}
+	if m.optPick.sel != 2 {
+		t.Fatalf("initial sel = %d, want 2 (high)", m.optPick.sel)
+	}
+
+	// Arrow down moves to Extra (index 3), another down wraps to Low (index 0).
+	sendKey(m, tea.KeyPressMsg{Code: tea.KeyDown})
+	if m.optPick.sel != 3 {
+		t.Fatalf("after Down: sel = %d, want 3", m.optPick.sel)
+	}
+	sendKey(m, tea.KeyPressMsg{Code: tea.KeyDown})
+	if m.optPick.sel != 0 {
+		t.Fatalf("after wrap Down: sel = %d, want 0", m.optPick.sel)
+	}
+	// Arrow up wraps back to index 3.
+	sendKey(m, tea.KeyPressMsg{Code: tea.KeyUp})
+	if m.optPick.sel != 3 {
+		t.Fatalf("after wrap Up: sel = %d, want 3", m.optPick.sel)
+	}
+
+	// Render and verify width, height, and truecolor Night Owl painting.
+	v := m.View()
+	assertWidth(t, v.Content, m.width)
+	if got := len(strings.Split(v.Content, "\n")); got != m.height {
+		t.Fatalf("rendered %d lines, want %d", got, m.height)
+	}
+	plain := ansi.Strip(v.Content)
+	if !strings.Contains(plain, "Thinking Level") || !strings.Contains(plain, "Extra") {
+		t.Fatalf("modal missing expected labels:\n%s", plain)
+	}
+
+	// Esc closes without applying.
+	sendKey(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.optPick.open {
+		t.Fatal("Esc did not close option picker")
+	}
+
+	// Typing a slash prefix "/mo" and pressing Enter selects & opens /model immediately!
+	typeText(m, "/mo")
+	sendKey(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.optPick.open || m.optPick.id != "model" {
+		t.Fatalf("expected /mo + Enter to open model picker, got open=%v id=%q", m.optPick.open, m.optPick.id)
+	}
+
+	// Typing filters live.
+	typeText(m, "opus")
+	if len(m.optPick.shown) != 1 || m.optPick.shown[0].Value != "claude-opus-5-5" {
+		t.Fatalf("filtered shown = %v, want claude-opus-5-5", m.optPick.shown)
+	}
+
+	// Enter returns a non-nil command (to call session/set_config_option) and closes the modal.
+	cmd := sendKey(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.optPick.open {
+		t.Fatal("Enter did not close option picker")
+	}
+	if cmd == nil {
+		t.Fatal("Enter on different option returned nil cmd")
+	}
+}
+
+func TestOptionPickerModeShowsDescriptionAndClickSelects(t *testing.T) {
+	m := newModelWithConfigs()
+	typeText(m, "/mode")
+	sendKey(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.optPick.open || m.optPick.id != "mode" {
+		t.Fatalf("expected mode picker open, got open=%v id=%q", m.optPick.open, m.optPick.id)
+	}
+
+	// Move down to "Accept edits" and verify its description renders inside the modal.
+	sendKey(m, tea.KeyPressMsg{Code: tea.KeyDown})
+	v := m.View()
+	assertWidth(t, v.Content, m.width)
+	plain := ansi.Strip(v.Content)
+	if !strings.Contains(plain, "Approve file edits without asking.") {
+		t.Fatalf("expected mode description in modal:\n%s", plain)
+	}
+
+	// Clicking row 3 ("Plan") selects it and returns a command.
+	cmd := m.handleClick(m.optPick.listTop + 3)
+	if m.optPick.open {
+		t.Fatal("click did not close option picker")
+	}
+	if cmd == nil {
+		t.Fatal("clicking Plan did not return apply cmd")
+	}
+}
+
+func TestNightOwlPaletteAndComposerBreathingRow(t *testing.T) {
+	m := newModelWithConfigs()
+	v := m.View()
+
+	// Verify Night Owl canvas (#011627 -> 1;22;39), panel (#0B253A -> 11;37;58), accent (#82AAFF -> 130;170;255).
+	if !strings.Contains(v.Content, "48;2;1;22;39") {
+		t.Error("view missing Night Owl #011627 canvas background")
+	}
+	if !strings.Contains(v.Content, "48;2;11;37;58") {
+		t.Error("view missing Night Owl #0B253A panel background")
+	}
+	if !strings.Contains(v.Content, "38;2;130;170;255") {
+		t.Error("view missing Night Owl #82AAFF accent")
+	}
+
+	// Composer should have a blank breathing row between the textarea and metadata row.
+	comp := strings.Split(ansi.Strip(m.composerView()), "\n")
+	// Expected rows: [0] top pad, [1] prompt line, [2] breathing pad, [3] metadata line, [4] bottom cap
+	if len(comp) != 5 {
+		t.Fatalf("single-line composer has %d rows, want 5 (including breathing row):\n%s", len(comp), strings.Join(comp, "\n"))
+	}
+	if strings.TrimSpace(strings.Trim(comp[2], " ┃")) != "" {
+		t.Fatalf("row 2 between input and metadata is not blank breathing space: %q", comp[2])
+	}
+}
+
+func TestOptionPickerRenderWidths(t *testing.T) {
+	m := newModelWithConfigs()
+	for _, w := range []int{60, 80, 100, 140} {
+		m.width = w
+		m.height = 30
+		for _, id := range []string{"model", "thought_level", "mode"} {
+			if !m.openOptions(id) {
+				t.Fatalf("openOptions(%q) returned false", id)
+			}
+			v := m.View()
+			assertWidth(t, v.Content, w)
+			if got := len(strings.Split(v.Content, "\n")); got != m.height {
+				t.Fatalf("width=%d id=%s: rendered %d lines, want %d", w, id, got, m.height)
+			}
+		}
+	}
+}

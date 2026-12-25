@@ -226,6 +226,7 @@ func (m *model) openSessions() tea.Cmd {
 	if m.attaching != "" {
 		return nil
 	}
+	m.optPick.open = false
 	m.pick = picker{open: true}
 
 	// Instant path: render cached sessions immediately and refresh in background.

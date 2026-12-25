@@ -7,42 +7,42 @@ import (
 	ansi "github.com/charmbracelet/x/ansi"
 )
 
-// Theme: OpenCode's exact dark surface ramp (#0a0a0a -> #141414 -> #1e1e1e)
-// with one warm accent (#fab283) and muted semantic colours.
+// Theme: OpenCode's exact Night Owl dark surface ramp (#011627 -> #0b253a -> #122e47)
+// matching ~/.config/opencode/cli.json ("theme": {"name": "nightowl"}).
 var (
-	colBg           = lipgloss.Color("#0A0A0A") // darkStep1: full-screen canvas
-	colPanel        = lipgloss.Color("#141414") // darkStep2: header, composer, modals, code blocks
-	colRaised       = lipgloss.Color("#1E1E1E") // darkStep3: user message card, active chips
-	colHover        = lipgloss.Color("#282828") // darkStep4: subtle hairline dividers
-	colBorderSubtle = lipgloss.Color("#282828") // darkStep4: inactive rules
-	colBorder       = lipgloss.Color("#3C3C3C") // darkStep6: dialog & card borders
-	colBorderActive = lipgloss.Color("#606060") // darkStep8: active border
-	colFaint        = lipgloss.Color("#606060") // darkStep8: hints, timestamps, disclosure
-	colDim          = lipgloss.Color("#808080") // darkStep11: secondary labels
-	colText         = lipgloss.Color("#EEEEEE") // darkStep12: primary foreground
-	colOnAccent     = lipgloss.Color("#0A0A0A") // high-contrast ink on accent fill
+	colBg           = lipgloss.Color("#011627") // nightOwlBg: full-screen midnight canvas
+	colPanel        = lipgloss.Color("#0B253A") // nightOwlPanel: header, composer, modals, code blocks
+	colRaised       = lipgloss.Color("#122E47") // elevated card: user message bubble, chips
+	colHover        = lipgloss.Color("#163552") // subtle highlight surface
+	colBorderSubtle = lipgloss.Color("#1D3B53") // hairline dividers on midnight/panel
+	colBorder       = lipgloss.Color("#5F7E97") // nightOwlMuted: dialog & card borders
+	colBorderActive = lipgloss.Color("#82AAFF") // nightOwlBlue: active border
+	colFaint        = lipgloss.Color("#5F7E97") // nightOwlMuted: hints, timestamps, disclosure
+	colDim          = lipgloss.Color("#89A4BB") // nightOwlLightGray: secondary labels
+	colText         = lipgloss.Color("#D6DEEB") // nightOwlFg: primary foreground
+	colOnAccent     = lipgloss.Color("#011627") // high-contrast dark ink on #82aaff fill
 
-	colAccent     = lipgloss.Color("#FAB283") // darkStep9: primary warm peach
-	colAccentSoft = lipgloss.Color("#FFC09F") // darkStep10: shimmer highlight
-	colSecondary  = lipgloss.Color("#5C9CF5") // darkSecondary: links, plan
-	colPurple     = lipgloss.Color("#9D7CD8") // darkAccent: thinking / reasoning
-	colGreen      = lipgloss.Color("#7FD88F") // darkGreen: done, inline code, diff +
-	colRed        = lipgloss.Color("#E06C75") // darkRed: error, failed, diff -
-	colOrange     = lipgloss.Color("#F5A742") // darkOrange: strong / warning
-	colYellow     = lipgloss.Color("#E5C07B") // darkYellow: quote, emph
-	colCyan       = lipgloss.Color("#56B6C2") // darkCyan: enumeration, link text
+	colAccent     = lipgloss.Color("#82AAFF") // nightOwlBlue: primary accent
+	colAccentSoft = lipgloss.Color("#A8C5FF") // shimmer highlight
+	colSecondary  = lipgloss.Color("#7FDBCA") // nightOwlCyan: secondary, plan, links
+	colPurple     = lipgloss.Color("#C792EA") // nightOwlPurple: thinking / reasoning
+	colGreen      = lipgloss.Color("#C5E478") // nightOwlGreen: done, inline code, diff +
+	colRed        = lipgloss.Color("#EF5350") // nightOwlRed: error, failed, diff -
+	colOrange     = lipgloss.Color("#F78C6C") // nightOwlOrange: numbers, warm accent
+	colYellow     = lipgloss.Color("#ECC48D") // nightOwlYellow: warning, strong, strings
+	colCyan       = lipgloss.Color("#7FDBCA") // nightOwlCyan: enumeration, link text
 
-	colDiffAdd   = lipgloss.Color("#4FD6BE")
-	colDiffAddBg = lipgloss.Color("#162624")
-	colDiffDel   = lipgloss.Color("#E06C75")
-	colDiffDelBg = lipgloss.Color("#37222C")
-	colDiffCtx   = lipgloss.Color("#828BB8")
+	colDiffAdd   = lipgloss.Color("#C5E478")
+	colDiffAddBg = lipgloss.Color("#0A2E1A")
+	colDiffDel   = lipgloss.Color("#EF5350")
+	colDiffDelBg = lipgloss.Color("#2D1B1B")
+	colDiffCtx   = lipgloss.Color("#7791A6")
 )
 
 const (
-	canvasBgSeq = "\x1b[48;2;10;10;10m" // #0A0A0A
-	panelBgSeq  = "\x1b[48;2;20;20;20m" // #141414
-	raisedBgSeq = "\x1b[48;2;30;30;30m" // #1E1E1E
+	canvasBgSeq = "\x1b[48;2;1;22;39m"  // #011627
+	panelBgSeq  = "\x1b[48;2;11;37;58m" // #0B253A
+	raisedBgSeq = "\x1b[48;2;18;46;71m" // #122E47
 )
 
 var (
@@ -63,7 +63,7 @@ var (
 	stBoldText = lipgloss.NewStyle().Foreground(colText).Bold(true)
 	stBoldAcc  = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
 
-	// User message card: warm accent rail + raised #1e1e1e fill.
+	// User message card: Night Owl accent rail + raised #122e47 fill.
 	stUserRail = lipgloss.NewStyle().Foreground(colAccent).Background(colBg)
 	stUserText = lipgloss.NewStyle().Foreground(colText).Background(colRaised)
 	stUserPad  = lipgloss.NewStyle().Background(colRaised)
@@ -100,8 +100,8 @@ var (
 
 	stFocus = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
 
-	// Dialogs: OpenCode DialogSelect surface (#141414 panel, subtle border,
-	// full-width #fab283 selected bar with dark ink).
+	// Dialogs: OpenCode DialogSelect surface (#0b253a panel, subtle border,
+	// full-width #82aaff selected bar with dark ink).
 	stModalBox = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(colBorder).
@@ -118,7 +118,7 @@ var (
 	stChoiceDim = lipgloss.NewStyle().Foreground(colDim).Background(colPanel)
 
 	// Dimmed backdrop behind modals.
-	stBackdrop = lipgloss.NewStyle().Foreground(lipgloss.Color("#3A3A3A")).Background(colBg)
+	stBackdrop = lipgloss.NewStyle().Foreground(lipgloss.Color("#2C455B")).Background(colBg)
 )
 
 // paintBg fills a rendered line to exact cell width under bgSeq, re-applying

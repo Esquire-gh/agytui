@@ -84,9 +84,10 @@ type model struct {
 	commands  []acp.Command
 	tier      string
 
-	// sessions & instant cache
-	pick   picker
-	scache sessionCache
+	// sessions & option dialogs
+	pick    picker
+	optPick optionPicker
+	scache  sessionCache
 
 	// attaching captures the history the agent replays during session/load
 	attaching  string
@@ -299,7 +300,7 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 	case "/model", "/mode", "/effort":
 		id := map[string]string{"/model": "model", "/mode": "mode", "/effort": "thought_level"}[cmd]
 		if arg == "" {
-			m.notice(m.optionList(id))
+			m.openOptions(id)
 			return true, nil
 		}
 		return true, m.setConfig(id, arg)
@@ -363,8 +364,30 @@ func (m *model) setConfig(id, value string) tea.Cmd {
 			}
 		}
 	}
+	// Fallback to session.modes when the agent exposes modes outside configOptions.
+	useSetMode := false
+	if resolved == "" && id == "mode" && len(m.modes) > 0 {
+		for _, md := range m.modes {
+			consider(strings.ToLower(md.ID))
+			consider(strings.ToLower(md.Name))
+		}
+		resolved = exact
+		if resolved == "" {
+			resolved = prefix
+		}
+		if resolved == "" {
+			resolved = contains
+		}
+		for _, md := range m.modes {
+			if strings.ToLower(md.ID) == resolved || strings.ToLower(md.Name) == resolved {
+				resolved = md.ID
+				useSetMode = true
+				break
+			}
+		}
+	}
 	if resolved == "" {
-		m.notice(fmt.Sprintf("unknown %s: %s\n%s", id, value, m.optionList(id)))
+		m.notice(fmt.Sprintf("unknown %s: %s\n%s", optionCmd(id), value, m.optionList(id)))
 		return nil
 	}
 
@@ -373,6 +396,12 @@ func (m *model) setConfig(id, value string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		if useSetMode {
+			err := c.Call(ctx, "session/set_mode", map[string]any{
+				"sessionId": sid, "modeId": resolved,
+			}, nil)
+			return configDoneMsg{id: id, value: resolved, err: err}
+		}
 		var res struct {
 			ConfigOptions []acp.ConfigOption `json:"configOptions"`
 		}
@@ -467,14 +496,19 @@ func (m *model) updatePalette() {
 		return
 	}
 	q := strings.ToLower(v)
+	var exact, rest []string
 	for _, name := range m.allCommands() {
 		base := "/" + name
-		if strings.HasPrefix(strings.ToLower(base), q) || q == "/" {
-			m.prompt = append(m.prompt, base)
-			if len(m.prompt) >= 8 {
-				break
-			}
+		low := strings.ToLower(base)
+		if low == q {
+			exact = append(exact, base)
+		} else if strings.HasPrefix(low, q) || q == "/" {
+			rest = append(rest, base)
 		}
+	}
+	m.prompt = append(exact, rest...)
+	if len(m.prompt) > 8 {
+		m.prompt = m.prompt[:8]
 	}
 }
 
@@ -494,6 +528,14 @@ func (m *model) allCommands() []string {
 	return out
 }
 
+func isBuiltInSlash(cmd string) bool {
+	switch strings.ToLower(strings.TrimSpace(cmd)) {
+	case "/sessions", "/resume", "/new", "/fork", "/model", "/mode", "/effort", "/context", "/clear", "/help", "/quit", "/exit", "/q":
+		return true
+	}
+	return false
+}
+
 func (m *model) commandDesc(cmd string) string {
 	switch cmd {
 	case "/sessions":
@@ -507,7 +549,7 @@ func (m *model) commandDesc(cmd string) string {
 	case "/mode":
 		return "default · accept-edits · auto · plan"
 	case "/effort":
-		return "low · medium · high"
+		return "low · medium · high · xhigh"
 	case "/context":
 		return "show context token usage"
 	case "/clear":
@@ -572,8 +614,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.cfg) > 0 {
 			m.cfg = msg.cfg
 			m.refreshConfigValues()
+		} else if msg.id == "mode" && msg.value != "" {
+			m.mode = msg.value
 		}
-		m.notice(fmt.Sprintf("%s → %s", msg.id, m.cfgName(msg.id)))
+		name := m.cfgName(msg.id)
+		if name == "" {
+			name = msg.value
+		}
+		m.notice(fmt.Sprintf("%s → %s", optionCmd(msg.id), name))
 		return m, nil
 
 	case newSessionMsg:
@@ -631,6 +679,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.perms) > 0 {
 			return m, nil
 		}
+		if m.optPick.open {
+			clean := strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " ")
+			clean = strings.ReplaceAll(clean, "\r", " ")
+			m.optPick.filter += clean
+			m.optPickRefresh()
+			return m, nil
+		}
 		if m.pick.open {
 			clean := strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " ")
 			clean = strings.ReplaceAll(clean, "\r", " ")
@@ -654,6 +709,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 
 	case tea.MouseWheelMsg:
+		if m.optPick.open {
+			if msg.Button == tea.MouseWheelUp {
+				m.optPickWheel(-1)
+			} else {
+				m.optPickWheel(1)
+			}
+			return m, nil
+		}
 		if m.pick.open {
 			if msg.Button == tea.MouseWheelUp {
 				m.pickWheel(-1)
@@ -695,6 +758,12 @@ func (m *model) handleClick(y int) tea.Cmd {
 	if len(m.perms) > 0 {
 		return nil
 	}
+	if m.optPick.open {
+		if !m.optPickClick(y) {
+			return nil
+		}
+		return m.optPickApplySelected()
+	}
 	if m.pick.open {
 		if !m.pickClick(y) {
 			return nil
@@ -723,6 +792,11 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// permission modal captures everything
 	if len(m.perms) > 0 {
 		return m.handlePermKey(k)
+	}
+
+	// the option picker (/model, /effort, /mode) captures everything while open
+	if m.optPick.open {
+		return m.handleOptPickKey(msg)
 	}
 
 	// the session picker captures everything while it is open
@@ -775,9 +849,14 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		if len(m.prompt) > 0 && m.input.Value() != m.prompt[m.psel] {
-			m.input.SetValue(m.prompt[m.psel])
+			picked := m.prompt[m.psel]
+			m.input.SetValue(picked)
 			m.input.CursorEnd()
 			m.prompt = nil
+			m.psel = 0
+			if !m.busy && m.attaching == "" && isBuiltInSlash(picked) {
+				return m, m.submitInput()
+			}
 			return m, nil
 		}
 		if m.continueBackslash() {
@@ -1181,7 +1260,7 @@ func (m *model) splash(w, bh int) []string {
 	blockLines = append(blockLines, centerLine(logo, m.width))
 	blockLines = append(blockLines, "")
 
-	// Subtle #141414 info panel
+	// Subtle #0b253a info panel
 	kv := func(k, v string) string {
 		if v == "" {
 			return ""
@@ -1272,8 +1351,8 @@ func (m *model) headerView() string {
 	left1 := "  " + stPanelBoldAc.Render("agytui") + stPanelFaint.Render(" · ") + stPanelBold.Render(truncateTo(name, room))
 	line1 := paintPanel(spread(left1, right1, w), w)
 
-	// OpenCode-style half-block bottom edge separates the #141414 bar cleanly
-	// from the #0A0A0A transcript canvas without wasting a full empty row.
+	// OpenCode-style half-block bottom edge separates the #0b253a bar cleanly
+	// from the #011627 transcript canvas without wasting a full empty row.
 	line2 := stPanelCap.Render(strings.Repeat("▀", max(w, 0)))
 
 	return line1 + "\n" + line2
@@ -1303,6 +1382,11 @@ func (m *model) composerView() string {
 	taLines := strings.Split(m.input.View(), "\n")
 	for _, l := range taLines {
 		rows = append(rows, paintCanvas(margin+rail+paintPanel(" "+l, bodyW), w))
+	}
+
+	// OpenCode-style breathing room between the prompt input and metadata row
+	if m.height >= 16 {
+		rows = append(rows, paintCanvas(margin+rail+paintPanel("", bodyW), w))
 	}
 
 	// OpenCode-style metadata bar inside bottom of the composer card
@@ -1350,7 +1434,7 @@ func (m *model) composerView() string {
 	}
 	rows = append(rows, paintCanvas(margin+rail+paintPanel(metaRow, bodyW), w))
 
-	// OpenCode SplitBorder half-block bottom edge (╹ + ▀ in #141414 on #0A0A0A)
+	// OpenCode SplitBorder half-block bottom edge (╹ + ▀ in #0b253a on #011627)
 	rows = append(rows, paintCanvas(margin+railStyle.Render("╹")+stPanelCap.Render(strings.Repeat("▀", bodyW)), w))
 
 	return strings.Join(rows, "\n")
@@ -1409,6 +1493,8 @@ func (m *model) footerView() string {
 		hints = []string{"↑↓ move · enter expand · ctrl+o all · esc done", "↑↓ · enter · esc"}
 	case len(m.perms) > 0:
 		hints = []string{"1-9 choose · y allow · a always · n deny", "y allow · n deny"}
+	case m.optPick.open:
+		hints = []string{"↑↓ move · enter select · type to filter · esc close", "↑↓ · enter select · esc"}
 	case m.pick.open:
 		hints = []string{"↑↓ move · enter open · ^f fork · ^n new · tab folders · esc close", "enter open · ^f fork · esc"}
 	case m.attaching != "":
@@ -1416,7 +1502,7 @@ func (m *model) footerView() string {
 	case m.busy:
 		hints = []string{"esc interrupt · ctrl+o tools · ↑↓ scroll", "esc stop"}
 	default:
-		hints = []string{"/sessions resume · tab tools · ctrl+o expand all · esc clear", "/sessions · ctrl+o · /help", "/help"}
+		hints = []string{"/sessions resume · /model switch · /effort level · /help", "/sessions · /model · /help", "/help"}
 	}
 
 	var leftRaw, leftStyled string
@@ -1447,7 +1533,7 @@ func (m *model) footerView() string {
 	}
 
 	hintStyled := stFaint.Render(hint)
-	if m.focusMode || m.pick.open {
+	if m.focusMode || m.pick.open || m.optPick.open {
 		hintStyled = stAccent.Render(hint)
 	}
 	if m.attaching != "" {
@@ -1493,14 +1579,21 @@ func (m *model) View() tea.View {
 	switch {
 	case len(m.perms) > 0:
 		modal = m.permView()
+	case m.optPick.open:
+		modal = m.optPickView()
 	case m.pick.open:
 		modal = m.pickerView()
 	}
 	if modal != "" {
 		body = m.overlay(body, modal)
-		if m.pick.open && len(m.perms) == 0 {
-			// Header (2) + overlayTop + box border/pad (2) + dialog header/scope/search/rule (4)
-			m.pick.listTop = m.bodyTop + m.overlayTop + 6
+		if len(m.perms) == 0 {
+			if m.optPick.open {
+				// Header (2) + overlayTop + box border/pad (2) + dialog header/search/rule (3)
+				m.optPick.listTop = m.bodyTop + m.overlayTop + 5
+			} else if m.pick.open {
+				// Header (2) + overlayTop + box border/pad (2) + dialog header/scope/search/rule (4)
+				m.pick.listTop = m.bodyTop + m.overlayTop + 6
+			}
 		}
 	}
 	v := tea.NewView(m.headerView() + "\n" + body + "\n" + m.composerView() + "\n" + m.footerView())

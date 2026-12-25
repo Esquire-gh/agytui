@@ -89,21 +89,21 @@ func strPtr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }
 func uintPtr(u uint) *uint    { return &u }
 
-// opencodeMarkdownStyle maps glamour elements directly to OpenCode's dark theme
-// tokens so markdown matches the surrounding TUI surfaces without harsh colours.
+// opencodeMarkdownStyle maps glamour elements directly to OpenCode's Night Owl
+// theme tokens so markdown matches the surrounding TUI surfaces cleanly.
 func opencodeMarkdownStyle() glamouransi.StyleConfig {
 	return glamouransi.StyleConfig{
 		Document: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				BlockPrefix: "\n",
 				BlockSuffix: "\n",
-				Color:       strPtr("#eeeeee"),
+				Color:       strPtr("#d6deeb"),
 			},
 			Margin: uintPtr(2),
 		},
 		BlockQuote: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
-				Color:  strPtr("#e5c07b"),
+				Color:  strPtr("#5f7e97"),
 				Italic: boolPtr(true),
 			},
 			Indent:      uintPtr(1),
@@ -112,7 +112,7 @@ func opencodeMarkdownStyle() glamouransi.StyleConfig {
 		List: glamouransi.StyleList{
 			StyleBlock: glamouransi.StyleBlock{
 				StylePrimitive: glamouransi.StylePrimitive{
-					Color: strPtr("#eeeeee"),
+					Color: strPtr("#d6deeb"),
 				},
 			},
 			LevelIndent: 2,
@@ -120,74 +120,74 @@ func opencodeMarkdownStyle() glamouransi.StyleConfig {
 		Heading: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				BlockSuffix: "\n",
-				Color:       strPtr("#fab283"),
+				Color:       strPtr("#82aaff"),
 				Bold:        boolPtr(true),
 			},
 		},
 		H1: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				Prefix: "# ",
-				Color:  strPtr("#fab283"),
+				Color:  strPtr("#82aaff"),
 				Bold:   boolPtr(true),
 			},
 		},
 		H2: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				Prefix: "## ",
-				Color:  strPtr("#fab283"),
+				Color:  strPtr("#82aaff"),
 				Bold:   boolPtr(true),
 			},
 		},
 		H3: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				Prefix: "### ",
-				Color:  strPtr("#ffc09f"),
+				Color:  strPtr("#7fdbca"),
 				Bold:   boolPtr(true),
 			},
 		},
 		H4: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				Prefix: "#### ",
-				Color:  strPtr("#eeeeee"),
+				Color:  strPtr("#d6deeb"),
 				Bold:   boolPtr(true),
 			},
 		},
 		H5: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				Prefix: "##### ",
-				Color:  strPtr("#808080"),
+				Color:  strPtr("#89a4bb"),
 				Bold:   boolPtr(true),
 			},
 		},
 		H6: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				Prefix: "###### ",
-				Color:  strPtr("#808080"),
+				Color:  strPtr("#5f7e97"),
 			},
 		},
 		Strikethrough: glamouransi.StylePrimitive{
 			CrossedOut: boolPtr(true),
-			Color:      strPtr("#606060"),
+			Color:      strPtr("#5f7e97"),
 		},
 		Emph: glamouransi.StylePrimitive{
-			Color:  strPtr("#e5c07b"),
+			Color:  strPtr("#c792ea"),
 			Italic: boolPtr(true),
 		},
 		Strong: glamouransi.StylePrimitive{
-			Color: strPtr("#f5a742"),
+			Color: strPtr("#ecc48d"),
 			Bold:  boolPtr(true),
 		},
 		HorizontalRule: glamouransi.StylePrimitive{
-			Color:  strPtr("#3c3c3c"),
+			Color:  strPtr("#1d3b53"),
 			Format: "\n────────────────────────────────\n",
 		},
 		Item: glamouransi.StylePrimitive{
 			BlockPrefix: "• ",
-			Color:       strPtr("#fab283"),
+			Color:       strPtr("#82aaff"),
 		},
 		Enumeration: glamouransi.StylePrimitive{
 			BlockPrefix: ". ",
-			Color:       strPtr("#56b6c2"),
+			Color:       strPtr("#7fdbca"),
 		},
 		Task: glamouransi.StyleTask{
 			StylePrimitive: glamouransi.StylePrimitive{},
@@ -195,69 +195,69 @@ func opencodeMarkdownStyle() glamouransi.StyleConfig {
 			Unticked:       "[ ] ",
 		},
 		Link: glamouransi.StylePrimitive{
-			Color:     strPtr("#5c9cf5"),
+			Color:     strPtr("#7fdbca"),
 			Underline: boolPtr(true),
 		},
 		LinkText: glamouransi.StylePrimitive{
-			Color: strPtr("#56b6c2"),
+			Color: strPtr("#82aaff"),
 		},
 		Image: glamouransi.StylePrimitive{
-			Color:     strPtr("#5c9cf5"),
+			Color:     strPtr("#7fdbca"),
 			Underline: boolPtr(true),
 		},
 		ImageText: glamouransi.StylePrimitive{
-			Color:  strPtr("#56b6c2"),
+			Color:  strPtr("#82aaff"),
 			Format: "Image: {{.text}} →",
 		},
 		Code: glamouransi.StyleBlock{
 			StylePrimitive: glamouransi.StylePrimitive{
 				Prefix:          " ",
 				Suffix:          " ",
-				Color:           strPtr("#7fd88f"),
-				BackgroundColor: strPtr("#141414"),
+				Color:           strPtr("#c5e478"),
+				BackgroundColor: strPtr("#0b253a"),
 			},
 		},
 		CodeBlock: glamouransi.StyleCodeBlock{
 			StyleBlock: glamouransi.StyleBlock{
 				StylePrimitive: glamouransi.StylePrimitive{
-					Color: strPtr("#eeeeee"),
+					Color: strPtr("#d6deeb"),
 				},
 				Margin: uintPtr(2),
 			},
 			Chroma: &glamouransi.Chroma{
-				Text:                glamouransi.StylePrimitive{Color: strPtr("#eeeeee")},
-				Error:               glamouransi.StylePrimitive{Color: strPtr("#e06c75")},
-				Comment:             glamouransi.StylePrimitive{Color: strPtr("#606060"), Italic: boolPtr(true)},
-				CommentPreproc:      glamouransi.StylePrimitive{Color: strPtr("#9d7cd8")},
-				Keyword:             glamouransi.StylePrimitive{Color: strPtr("#9d7cd8")},
-				KeywordReserved:     glamouransi.StylePrimitive{Color: strPtr("#9d7cd8")},
-				KeywordNamespace:    glamouransi.StylePrimitive{Color: strPtr("#e06c75")},
-				KeywordType:         glamouransi.StylePrimitive{Color: strPtr("#e5c07b")},
-				Operator:            glamouransi.StylePrimitive{Color: strPtr("#56b6c2")},
-				Punctuation:         glamouransi.StylePrimitive{Color: strPtr("#808080")},
-				Name:                glamouransi.StylePrimitive{Color: strPtr("#eeeeee")},
-				NameBuiltin:         glamouransi.StylePrimitive{Color: strPtr("#fab283")},
-				NameTag:             glamouransi.StylePrimitive{Color: strPtr("#e06c75")},
-				NameAttribute:       glamouransi.StylePrimitive{Color: strPtr("#e5c07b")},
-				NameClass:           glamouransi.StylePrimitive{Color: strPtr("#e5c07b")},
-				NameConstant:        glamouransi.StylePrimitive{Color: strPtr("#f5a742")},
-				NameDecorator:       glamouransi.StylePrimitive{Color: strPtr("#fab283")},
-				NameFunction:        glamouransi.StylePrimitive{Color: strPtr("#5c9cf5")},
-				LiteralNumber:       glamouransi.StylePrimitive{Color: strPtr("#f5a742")},
-				LiteralString:       glamouransi.StylePrimitive{Color: strPtr("#7fd88f")},
-				LiteralStringEscape: glamouransi.StylePrimitive{Color: strPtr("#56b6c2")},
-				GenericDeleted:      glamouransi.StylePrimitive{Color: strPtr("#e06c75")},
+				Text:                glamouransi.StylePrimitive{Color: strPtr("#d6deeb")},
+				Error:               glamouransi.StylePrimitive{Color: strPtr("#ef5350")},
+				Comment:             glamouransi.StylePrimitive{Color: strPtr("#637777"), Italic: boolPtr(true)},
+				CommentPreproc:      glamouransi.StylePrimitive{Color: strPtr("#c792ea")},
+				Keyword:             glamouransi.StylePrimitive{Color: strPtr("#c792ea")},
+				KeywordReserved:     glamouransi.StylePrimitive{Color: strPtr("#c792ea")},
+				KeywordNamespace:    glamouransi.StylePrimitive{Color: strPtr("#c792ea")},
+				KeywordType:         glamouransi.StylePrimitive{Color: strPtr("#c5e478")},
+				Operator:            glamouransi.StylePrimitive{Color: strPtr("#7fdbca")},
+				Punctuation:         glamouransi.StylePrimitive{Color: strPtr("#d6deeb")},
+				Name:                glamouransi.StylePrimitive{Color: strPtr("#d6deeb")},
+				NameBuiltin:         glamouransi.StylePrimitive{Color: strPtr("#82aaff")},
+				NameTag:             glamouransi.StylePrimitive{Color: strPtr("#7fdbca")},
+				NameAttribute:       glamouransi.StylePrimitive{Color: strPtr("#c5e478")},
+				NameClass:           glamouransi.StylePrimitive{Color: strPtr("#c5e478")},
+				NameConstant:        glamouransi.StylePrimitive{Color: strPtr("#f78c6c")},
+				NameDecorator:       glamouransi.StylePrimitive{Color: strPtr("#c792ea")},
+				NameFunction:        glamouransi.StylePrimitive{Color: strPtr("#82aaff")},
+				LiteralNumber:       glamouransi.StylePrimitive{Color: strPtr("#f78c6c")},
+				LiteralString:       glamouransi.StylePrimitive{Color: strPtr("#ecc48d")},
+				LiteralStringEscape: glamouransi.StylePrimitive{Color: strPtr("#7fdbca")},
+				GenericDeleted:      glamouransi.StylePrimitive{Color: strPtr("#ef5350")},
 				GenericEmph:         glamouransi.StylePrimitive{Italic: boolPtr(true)},
-				GenericInserted:     glamouransi.StylePrimitive{Color: strPtr("#7fd88f")},
+				GenericInserted:     glamouransi.StylePrimitive{Color: strPtr("#c5e478")},
 				GenericStrong:       glamouransi.StylePrimitive{Bold: boolPtr(true)},
-				GenericSubheading:   glamouransi.StylePrimitive{Color: strPtr("#fab283")},
-				Background:          glamouransi.StylePrimitive{BackgroundColor: strPtr("#141414")},
+				GenericSubheading:   glamouransi.StylePrimitive{Color: strPtr("#82aaff")},
+				Background:          glamouransi.StylePrimitive{BackgroundColor: strPtr("#0b253a")},
 			},
 		},
 		Table: glamouransi.StyleTable{
 			StyleBlock: glamouransi.StyleBlock{
 				StylePrimitive: glamouransi.StylePrimitive{
-					Color: strPtr("#eeeeee"),
+					Color: strPtr("#d6deeb"),
 				},
 			},
 			CenterSeparator: strPtr("┼"),
@@ -365,8 +365,8 @@ func (b *block) renderText(width int) []string {
 }
 
 // renderUser draws the person's message as an OpenCode UserMessage card:
-// subtle outer margin on the #0a0a0a canvas, warm #fab283 left rail, raised
-// #1e1e1e fill, and breathing room around multiline text.
+// subtle outer margin on the #011627 canvas, #82aaff left rail, raised
+// #122e47 fill, and breathing room around multiline text.
 func (b *block) renderUser(width int) []string {
 	margin := 2
 	if width < 48 {

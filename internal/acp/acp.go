@@ -110,8 +110,9 @@ func (u Update) ToolContents() []ToolContent {
 // ---------- session shapes ----------
 
 type Mode struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 type Modes struct {
