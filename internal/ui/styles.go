@@ -93,10 +93,22 @@ var (
 	stPanelBoldAc = lipgloss.NewStyle().Foreground(colAccent).Background(colPanel).Bold(true)
 	stPanelGreen  = lipgloss.NewStyle().Foreground(colGreen).Background(colPanel)
 	stPanelRed    = lipgloss.NewStyle().Foreground(colRed).Background(colPanel)
+	stPanelYellow = lipgloss.NewStyle().Foreground(colYellow).Background(colPanel)
+	stPanelPurple = lipgloss.NewStyle().Foreground(colPurple).Background(colPanel)
+	stPanelCyan   = lipgloss.NewStyle().Foreground(colCyan).Background(colPanel)
 	stPanelRule   = lipgloss.NewStyle().Foreground(colBorderSubtle).Background(colPanel)
 	stPanelCap    = lipgloss.NewStyle().Foreground(colPanel).Background(colBg)
 	stPanelBadge  = lipgloss.NewStyle().Foreground(colAccent).Background(colRaised).Bold(true)
 	stPanelChip   = lipgloss.NewStyle().Foreground(colDim).Background(colRaised)
+
+	// Thought rail & inline activity indicator.
+	stThoughtRail  = lipgloss.NewStyle().Foreground(colPurple)
+	stThoughtMuted = lipgloss.NewStyle().Foreground(colDim).Italic(true)
+	stCmdLine      = lipgloss.NewStyle().Foreground(colCyan).Background(colPanel)
+	stLocPath      = lipgloss.NewStyle().Foreground(colFaint)
+	stActivityDot  = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
+	stActivityLit  = lipgloss.NewStyle().Foreground(colText).Bold(true)
+	stPurpleLit    = lipgloss.NewStyle().Foreground(lipgloss.Color("#E2B8FF")).Bold(true)
 
 	stFocus = lipgloss.NewStyle().Foreground(colAccent).Bold(true)
 

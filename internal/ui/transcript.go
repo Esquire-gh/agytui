@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	ansi "github.com/charmbracelet/x/ansi"
 )
@@ -55,9 +56,16 @@ func (m *model) expanded(key string, r row) bool {
 		return m.groups[key]
 	}
 	if len(r.blocks) == 1 {
-		return r.blocks[0].expanded
+		return m.blockExpanded(r.blocks[0])
 	}
 	return false
+}
+
+func (m *model) blockExpanded(b *block) bool {
+	if b.kind == bkThought && m.showThinking {
+		return !b.expanded // when showThinking is on, clicking toggles off
+	}
+	return b.expanded
 }
 
 func (m *model) toggle(key string) {
@@ -110,22 +118,33 @@ func (m *model) build(width int) built {
 	}
 
 	first := true
-	for _, r := range m.rows() {
+	addGap := func() {
 		if !first {
 			out.lines = append(out.lines, "")
 			out.keys = append(out.keys, "")
 		}
 		first = false
+	}
 
+	for _, r := range m.rows() {
 		b := r.blocks[0]
 		switch {
 		case b.kind == bkUser:
+			addGap()
 			appendLines(r.key, b.renderUser(m.width))
 
 		case b.kind == bkText:
+			// Do not paint an empty streaming placeholder; the inline activity
+			// indicator sits directly under the user's message or previous step
+			// until real assistant text arrives.
+			if strings.TrimSpace(b.text) == "" {
+				continue
+			}
+			addGap()
 			appendLines(r.key, b.renderText(width))
 
 		case r.group:
+			addGap()
 			if b.collapsible() {
 				out.focus = append(out.focus, r.key)
 			}
@@ -138,33 +157,159 @@ func (m *model) build(width int) built {
 					cl := withGutter(m.collapsedRowLines(child, width-4, m.editing(key)), m.gutter(key)+"  ")
 					lines = append(lines, cl...)
 				}
+			} else if preview := groupActivePreview(r.blocks, width-4); len(preview) > 0 {
+				lines = append(lines, preview...)
 			}
 			appendLines(r.key, lines)
 
 		case b.kind == bkTool:
+			addGap()
 			if b.hasBody() {
 				out.focus = append(out.focus, r.key)
 			}
 			appendLines(r.key, withGutter(b.renderTool(width-2, b.expanded, m.editing(r.key)), m.gutter(r.key)))
 
 		case b.kind == bkThought:
+			rendered := b.renderThought(width-2, m.blockExpanded(b), m.editing(r.key))
+			if len(rendered) == 0 {
+				continue
+			}
+			addGap()
 			out.focus = append(out.focus, r.key)
-			appendLines(r.key, withGutter(b.renderThought(width-2, b.expanded, m.editing(r.key)), m.gutter(r.key)))
+			appendLines(r.key, withGutter(rendered, m.gutter(r.key)))
 
 		case b.kind == bkPlan:
-			appendLines(r.key, indentLines(b.renderPlan(width-2)))
+			rendered := b.renderPlan(width - 2)
+			if len(rendered) == 0 {
+				continue
+			}
+			addGap()
+			appendLines(r.key, indentLines(rendered))
 
 		case b.kind == bkTurn:
+			addGap()
 			appendLines(r.key, indentLines(b.renderTurn(width-2)))
 
 		case b.kind == bkError:
+			addGap()
 			appendLines(r.key, indentLines(b.renderError(width-2)))
 
 		default:
+			addGap()
 			appendLines(r.key, indentLines(b.renderNotice(width-2)))
 		}
 	}
+
+	// Inline working / thinking indicator directly beneath the last visible item
+	// in the chat stream (user message, thought, tool step, or mid-response text).
+	if m.busy || m.attaching != "" {
+		if len(out.lines) > 0 {
+			out.lines = append(out.lines, "")
+			out.keys = append(out.keys, "")
+		}
+		appendLines("", []string{"  " + m.activityLine(max(width-2, 16))})
+	}
+
 	return out
+}
+
+// activePhase inspects the current session state and trailing transcript blocks
+// to produce a clear, human-readable status for the inline indicator and window title.
+func (m *model) activePhase() (phase, detail string, purple bool) {
+	if m.attaching != "" {
+		return "Opening session", shortID(m.attaching), false
+	}
+	if m.cancelling {
+		return "Interrupting", "", false
+	}
+	// Walk backwards from the newest block in the current turn.
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		b := m.blocks[i]
+		if b.kind == bkUser || b.kind == bkTurn {
+			break
+		}
+		switch b.kind {
+		case bkTool:
+			if b.status == "in_progress" || b.status == "pending" {
+				verb := toolActiveVerb(b.toolKind)
+				return verb, b.displayTitle(), false
+			}
+		case bkThought:
+			if b.streaming {
+				return "Thinking", thoughtTitle(b.text), true
+			}
+		case bkText:
+			if b.streaming && strings.TrimSpace(b.text) != "" {
+				return "Responding", "", false
+			}
+		}
+	}
+	return "Thinking", "", true
+}
+
+func toolActiveVerb(kind string) string {
+	switch strings.ToLower(kind) {
+	case "read":
+		return "Reading"
+	case "edit", "write":
+		return "Editing"
+	case "execute":
+		return "Running"
+	case "search":
+		return "Searching"
+	case "fetch":
+		return "Fetching"
+	case "delete":
+		return "Deleting"
+	case "move":
+		return "Moving"
+	default:
+		return "Working"
+	}
+}
+
+func (m *model) activityLine(width int) string {
+	phase, detail, purple := m.activePhase()
+	var elapsed time.Duration
+	if !m.turnStart.IsZero() && m.busy {
+		elapsed = time.Since(m.turnStart)
+	}
+	return renderActivity(phase, detail, elapsed, m.turnUsage, purple, width)
+}
+
+// groupActivePreview shows a compact 1-line live peek of the currently active
+// tool or thought inside a collapsed group so progress is immediately visible.
+func groupActivePreview(run []*block, width int) []string {
+	for i := len(run) - 1; i >= 0; i-- {
+		b := run[i]
+		if b.kind == bkTool && (b.status == "in_progress" || b.status == "pending") {
+			title := b.displayTitle()
+			if b.argsSummary != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(b.argsSummary)) {
+				title += " " + b.argsSummary
+			}
+			line := "    " + stRule.Render("└") + " " + stAccent.Render(spin()) + " " + stDim.Render(truncateTo(title, max(width-6, 10)))
+			return []string{line}
+		}
+		if b.kind == bkThought && b.streaming {
+			tail := lastNonEmptyLine(b.text)
+			if tail == "" {
+				continue
+			}
+			line := "    " + stThoughtRail.Render("└") + " " + stThoughtMuted.Render(truncateTo(tail, max(width-6, 10)))
+			return []string{line}
+		}
+	}
+	return nil
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // editing reports whether a row currently owns focus.
@@ -192,7 +337,7 @@ func (m *model) collapsedRowLines(b *block, width int, focused bool) []string {
 	case bkTool:
 		return b.renderTool(width, b.expanded, focused)
 	case bkThought:
-		return b.renderThought(width, b.expanded, focused)
+		return b.renderThought(width, m.blockExpanded(b), focused)
 	}
 	return nil
 }
@@ -234,8 +379,27 @@ func (m *model) groupHead(r row, width int) string {
 	head := markStyle.Render(marker) + " " + style.Render(label)
 	if active {
 		head += stAccent.Render("  " + spin())
+	} else if d := groupDuration(r.blocks); d >= 100*time.Millisecond {
+		head += stToolMeta.Render(" · " + shortDur(d))
 	}
 	return ansi.Truncate(head, width, "…")
+}
+
+func groupDuration(run []*block) time.Duration {
+	var first time.Time
+	var last time.Time
+	for _, b := range run {
+		if !b.started.IsZero() && (first.IsZero() || b.started.Before(first)) {
+			first = b.started
+		}
+		if !b.ended.IsZero() && b.ended.After(last) {
+			last = b.ended
+		}
+	}
+	if first.IsZero() || last.IsZero() || !last.After(first) {
+		return 0
+	}
+	return last.Sub(first)
 }
 
 // groupLabel counts the run by what it did, and says whether it is still going.
@@ -243,6 +407,7 @@ func groupLabel(run []*block) (string, bool) {
 	counts := map[string]int{}
 	thoughts := 0
 	active := false
+	failed := 0
 	var firstThought string
 	for _, b := range run {
 		if b.kind == bkThought {
@@ -258,10 +423,16 @@ func groupLabel(run []*block) (string, bool) {
 		if b.status != "completed" && b.status != "failed" {
 			active = true
 		}
+		if b.status == "failed" {
+			failed++
+		}
 		counts[toolCategory(b)]++
 	}
 	if len(counts) == 0 {
 		label := "Thought"
+		if active {
+			label = "Thinking"
+		}
 		if firstThought != "" {
 			label += ": " + firstThought
 		}
@@ -272,7 +443,7 @@ func groupLabel(run []*block) (string, bool) {
 	}
 
 	var parts []string
-	for _, cat := range []string{"read", "edit", "write", "command", "search", "fetch", "tool"} {
+	for _, cat := range []string{"read", "edit", "write", "command", "search", "fetch", "delete", "move", "tool"} {
 		n := counts[cat]
 		if n == 0 {
 			continue
@@ -291,9 +462,19 @@ func groupLabel(run []*block) (string, bool) {
 		}
 		parts = append(parts, fmt.Sprintf("%d %s", n, name))
 	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", failed))
+	}
 	verb := "Explored"
+	if counts["edit"] > 0 || counts["write"] > 0 || counts["command"] > 0 {
+		verb = "Worked"
+	}
 	if active {
-		verb = "Exploring"
+		if verb == "Worked" {
+			verb = "Working"
+		} else {
+			verb = "Exploring"
+		}
 	}
 	return verb + ": " + strings.Join(parts, ", "), active
 }

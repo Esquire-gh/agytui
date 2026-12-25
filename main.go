@@ -111,24 +111,27 @@ func main() {
 				fmt.Fprintln(os.Stderr, "agent:", line)
 			}
 		},
+		Exit: func(err error) {
+			select {
+			case events <- ui.Event{Exit: err}:
+			default:
+			}
+		},
 	})
 	if err != nil {
 		fail("%v", err)
 	}
 	defer client.Close()
 
-	var init struct {
-		ProtocolVersion   int            `json:"protocolVersion"`
-		AgentCapabilities map[string]any `json:"agentCapabilities"`
-	}
+	var initRes acp.InitializeResult
 	if err := client.Call(ctx, "initialize", map[string]any{
 		"protocolVersion": 1,
 		"clientCapabilities": map[string]any{
-			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
-			"terminal": false,
+			"fs":       map[string]any{"readTextFile": true, "writeTextFile": true},
+			"terminal": true,
 		},
-		"clientInfo": map[string]any{"name": "agytui", "version": "0.1.0"},
-	}, &init); err != nil {
+		"clientInfo": map[string]any{"name": "agytui", "version": "0.2.0"},
+	}, &initRes); err != nil {
 		fail("initialize failed: %v", err)
 	}
 
@@ -138,7 +141,7 @@ func main() {
 
 	var (
 		sess   acp.SessionResult
-		opts   []ui.Option
+		opts   = []ui.Option{ui.WithInit(initRes)}
 		replay []acp.Update
 	)
 	if resume != "" {
@@ -152,6 +155,9 @@ func main() {
 			gate.wait(time.Second, 100*time.Millisecond)
 			resume = ""
 		} else {
+			if sess.SessionID == "" {
+				sess.SessionID = resume
+			}
 			replay = gate.wait(20*time.Second, 250*time.Millisecond)
 			replay = append(replay, drain(events)...)
 		}
@@ -172,17 +178,29 @@ func main() {
 	if _, err := p.Run(); err != nil {
 		fail("%v", err)
 	}
+
+	// Best-effort clean session close if the agent advertises session/close.
+	if sid := model.SessionID(); sid != "" {
+		if initRes.AgentCapabilities.SupportsClose() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			client.CloseSession(closeCtx, sid)
+			cancel()
+		}
+		if model.HasTurns() {
+			fmt.Fprintf(os.Stderr, "agytui: resume this session with: agytui --resume %s\n", sid)
+		}
+	}
 }
 
 // mostRecentSession finds the newest session recorded for this folder.
 func mostRecentSession(ctx context.Context, c *acp.Client, cwd string) string {
-	var res acp.ListSessionsResult
-	if err := c.Call(ctx, "session/list", map[string]any{"cwd": cwd}, &res); err != nil {
+	list, err := c.ListAllSessions(ctx, cwd)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "agytui: could not list sessions: %v\n", err)
 		return ""
 	}
 	var best acp.SessionSummary
-	for _, s := range res.Sessions {
+	for _, s := range list {
 		if s.Cwd != cwd {
 			continue
 		}

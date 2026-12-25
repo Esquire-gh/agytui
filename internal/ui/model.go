@@ -17,7 +17,8 @@ import (
 )
 
 const (
-	defaultPlaceholder = "Ask anything…  (shift+enter newline · / for commands)"
+	defaultPlaceholder = "Ask anything…  (@ files · ! shell · / commands)"
+	busyPlaceholder    = "Type a follow-up to queue…  (esc to stop)"
 	maxComposerRows    = 8
 )
 
@@ -29,10 +30,12 @@ type Event struct {
 	Update *acp.Update
 	Perm   *acp.PermissionRequest
 	Log    string
+	Exit   error
 }
 
 type turnDoneMsg struct {
 	started time.Time
+	res     acp.PromptResult
 	err     error
 }
 
@@ -71,18 +74,34 @@ type model struct {
 	lineCount  int
 	overlayTop int
 
-	input  textarea.Model
-	prompt []string
-	psel   int
+	input    textarea.Model
+	prompt   []string
+	psel     int
+	files    []string
+	mentions []string
+	msel     int
+	mstart   int
 
-	// session
+	// prompt history & follow-up queue
+	history   []string
+	histIdx   int
+	histDraft string
+	queue     []string
+
+	// session & capabilities
 	sessionID string
 	title     string
+	branch    string
+	agentInfo acp.AgentInfo
+	agentCaps acp.AgentCapabilities
 	modes     []acp.Mode
 	mode      string
 	cfg       []acp.ConfigOption
 	commands  []acp.Command
 	tier      string
+
+	// display preferences
+	showThinking bool
 
 	// sessions & option dialogs
 	pick    picker
@@ -99,15 +118,28 @@ type model struct {
 	// telemetry
 	used, size int
 	cost       string
+	turnUsage  *acp.TurnUsage
 
-	busy      bool
-	turnStart time.Time
+	busy       bool
+	cancelling bool
+	turnStart  time.Time
 
 	perms []acp.PermissionRequest
 }
 
 // Option adjusts the model at construction.
 type Option func(*model)
+
+// WithInit records the initialize handshake result (agent info, capabilities, tier).
+func WithInit(res acp.InitializeResult) Option {
+	return func(m *model) {
+		m.agentInfo = res.AgentInfo
+		m.agentCaps = res.AgentCapabilities
+		if t := res.Tier(); t != "" && m.tier == "" {
+			m.tier = t
+		}
+	}
+}
 
 // Resumed installs a session that was loaded before the program started,
 // together with the history the agent replayed for it.
@@ -118,6 +150,19 @@ func Resumed(res acp.SessionResult, replay []acp.Update) Option {
 		m.replay = replay
 		m.finishAttach()
 	}
+}
+
+// SessionID returns the currently active session ID.
+func (m *model) SessionID() string { return m.sessionID }
+
+// HasTurns reports whether the transcript has at least one user turn.
+func (m *model) HasTurns() bool {
+	for _, b := range m.blocks {
+		if b.kind == bkUser {
+			return true
+		}
+	}
+	return false
 }
 
 // New builds the TUI model for an initialized ACP session.
@@ -166,6 +211,7 @@ func New(c *acp.Client, ev chan Event, sess acp.SessionResult, cwd string, opts 
 		input:     ta,
 		follow:    true,
 		groups:    map[string]bool{},
+		histIdx:   -1,
 		bodyTop:   2,
 		sessionID: sess.SessionID,
 		cfg:       sess.ConfigOptions,
@@ -221,6 +267,12 @@ func (m *model) Init() tea.Cmd {
 	if cmd := m.prefetchSessions("cwd"); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
+	if cmd := gitBranchCmd(m.cwd); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if cmd := indexFilesCmd(m.cwd); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -236,10 +288,43 @@ func waitEvent(ch chan Event) tea.Cmd {
 	}
 }
 
+func (m *model) recordHistory(text string) {
+	if text == "" {
+		return
+	}
+	if len(m.history) == 0 || m.history[len(m.history)-1] != text {
+		m.history = append(m.history, text)
+		if len(m.history) > 200 {
+			m.history = m.history[len(m.history)-200:]
+		}
+	}
+	m.histIdx = -1
+	m.histDraft = ""
+}
+
+func (m *model) hasActiveShell() bool {
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		b := m.blocks[i]
+		if b.kind == bkTool && strings.HasPrefix(b.id, "shell-") && b.status == "in_progress" {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *model) submit(text string) tea.Cmd {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
+	}
+	// Inline local shell: `!git status` runs directly in cwd without consuming agent quota.
+	if strings.HasPrefix(text, "!") && len(strings.TrimSpace(text[1:])) > 0 {
+		m.recordHistory(text)
+		cmd := m.runLocalShell(text[1:])
+		if cmd == nil {
+			return nil
+		}
+		return tea.Batch(tick(), cmd)
 	}
 	if m.attaching != "" {
 		m.notice("still opening a session")
@@ -248,12 +333,20 @@ func (m *model) submit(text string) tea.Cmd {
 	if handled, cmd := m.slash(text); handled {
 		return cmd
 	}
+	m.recordHistory(text)
+	if m.busy {
+		// Queue follow-up prompts while the agent is working; they fire in FIFO order
+		// once the current turn finishes.
+		m.queue = append(m.queue, text)
+		return nil
+	}
 
 	m.blocks = append(m.blocks, &block{kind: bkUser, text: text})
-	m.blocks = append(m.blocks, &block{kind: bkText, streaming: true})
 	m.busy = true
+	m.cancelling = false
+	m.turnUsage = nil
 	m.turnStart = time.Now()
-	m.input.Placeholder = ""
+	m.input.Placeholder = busyPlaceholder
 	m.follow = true
 	m.focusMode = false
 	m.focusKey = ""
@@ -265,12 +358,13 @@ func (m *model) submit(text string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		debugf("prompt start sid=%s", sid)
+		var res acp.PromptResult
 		err := c.Call(ctx, "session/prompt", map[string]any{
 			"sessionId": sid,
 			"prompt":    []map[string]any{{"type": "text", "text": text}},
-		}, nil)
-		debugf("prompt done err=%v", err)
-		return turnDoneMsg{started: start, err: err}
+		}, &res)
+		debugf("prompt done stop=%s err=%v", res.StopReason, err)
+		return turnDoneMsg{started: start, res: res, err: err}
 	})
 }
 
@@ -297,6 +391,34 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 	case "/help":
 		m.notice(helpText)
 		return true, nil
+	case "/thinking":
+		m.showThinking = !m.showThinking
+		if m.showThinking {
+			m.notice("thinking traces → expanded")
+		} else {
+			m.notice("thinking traces → collapsed")
+		}
+		return true, nil
+	case "/copy":
+		return true, m.copyLastResponse()
+	case "/editor":
+		return true, m.openExternalEditor()
+	case "/context":
+		m.notice(m.contextSummary())
+		return true, nil
+	}
+
+	if m.busy {
+		// Session-mutating built-ins wait until idle so we never clobber an active turn.
+		switch cmd {
+		case "/model", "/mode", "/effort", "/sessions", "/resume", "/fork", "/new":
+			m.notice("wait for the current turn to finish (or press esc) before running " + cmd)
+			return true, nil
+		}
+		return false, nil
+	}
+
+	switch cmd {
 	case "/model", "/mode", "/effort":
 		id := map[string]string{"/model": "model", "/mode": "mode", "/effort": "thought_level"}[cmd]
 		if arg == "" {
@@ -316,11 +438,58 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 		return true, m.beginAttach(m.sessionID, true)
 	case "/new":
 		return true, m.newSession()
-	case "/context":
-		m.notice(fmt.Sprintf("context  %s / %s", fmtTokens(m.used), fmtTokens(m.size)))
-		return true, nil
 	}
 	return false, nil
+}
+
+func (m *model) contextSummary() string {
+	var lines []string
+	if m.size > 0 {
+		pct := (m.used * 100) / m.size
+		lines = append(lines, fmt.Sprintf("context   %s / %s (%d%%)", fmtTokens(m.used), fmtTokens(m.size), pct))
+	} else {
+		lines = append(lines, "context   no usage reported yet")
+	}
+	if u := m.latestTurnUsage(); u != nil && !u.Empty() {
+		parts := []string{
+			fmt.Sprintf("in %s", fmtTokens(u.InputTokens)),
+			fmt.Sprintf("out %s", fmtTokens(u.OutputTokens)),
+		}
+		if u.ThoughtTokens > 0 {
+			parts = append(parts, fmt.Sprintf("thought %s", fmtTokens(u.ThoughtTokens)))
+		}
+		if u.CachedReadTokens > 0 {
+			parts = append(parts, fmt.Sprintf("cached %s", fmtTokens(u.CachedReadTokens)))
+		}
+		lines = append(lines, "last turn "+strings.Join(parts, " · "))
+	}
+	if m.cost != "" {
+		lines = append(lines, "cost      "+m.cost)
+	}
+	if m.agentInfo.Name != "" {
+		ag := m.agentInfo.Title
+		if ag == "" {
+			ag = m.agentInfo.Name
+		}
+		if m.agentInfo.Version != "" {
+			ag += " " + m.agentInfo.Version
+		}
+		lines = append(lines, "agent     "+ag)
+	}
+	lines = append(lines, "session   "+m.sessionID)
+	return strings.Join(lines, "\n")
+}
+
+func (m *model) latestTurnUsage() *acp.TurnUsage {
+	if m.turnUsage != nil && !m.turnUsage.Empty() {
+		return m.turnUsage
+	}
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		if m.blocks[i].kind == bkTurn && m.blocks[i].usage != nil && !m.blocks[i].usage.Empty() {
+			return m.blocks[i].usage
+		}
+	}
+	return nil
 }
 
 // setConfig asks the agent for a config change and refreshes the options from
@@ -460,6 +629,8 @@ func (m *model) submitInput() tea.Cmd {
 	m.input.SetHeight(1)
 	m.prompt = nil
 	m.psel = 0
+	m.mentions = nil
+	m.msel = 0
 	return m.submit(v)
 }
 
@@ -486,6 +657,16 @@ func (m *model) continueBackslash() bool {
 	m.input.SetValue(v[:len(v)-1] + "\n")
 	m.input.MoveToEnd()
 	return true
+}
+
+func (m *model) updateCompletions() {
+	m.updatePalette()
+	if len(m.prompt) > 0 {
+		m.mentions = nil
+		m.msel = 0
+		return
+	}
+	m.updateMentions()
 }
 
 func (m *model) updatePalette() {
@@ -515,7 +696,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"resume", "new", "fork", "model", "mode", "effort", "context", "clear", "help", "quit"} {
+	for _, n := range []string{"resume", "new", "fork", "model", "mode", "effort", "thinking", "copy", "editor", "context", "clear", "help", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -530,7 +711,7 @@ func (m *model) allCommands() []string {
 
 func isBuiltInSlash(cmd string) bool {
 	switch strings.ToLower(strings.TrimSpace(cmd)) {
-	case "/sessions", "/resume", "/new", "/fork", "/model", "/mode", "/effort", "/context", "/clear", "/help", "/quit", "/exit", "/q":
+	case "/sessions", "/resume", "/new", "/fork", "/model", "/mode", "/effort", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
 		return true
 	}
 	return false
@@ -550,8 +731,14 @@ func (m *model) commandDesc(cmd string) string {
 		return "default · accept-edits · auto · plan"
 	case "/effort":
 		return "low · medium · high · xhigh"
+	case "/thinking":
+		return "toggle expanded thinking traces"
+	case "/copy":
+		return "copy last assistant response"
+	case "/editor":
+		return "compose prompt in $EDITOR"
 	case "/context":
-		return "show context token usage"
+		return "show context & turn token usage"
 	case "/clear":
 		return "clear transcript"
 	case "/help":
@@ -577,8 +764,30 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.layout()
 		return m, nil
 
+	case gitBranchMsg:
+		m.branch = msg.branch
+		return m, nil
+
+	case fileIndexMsg:
+		m.files = msg.files
+		return m, nil
+
+	case shellDoneMsg:
+		m.applyShellDone(msg)
+		return m, gitBranchCmd(m.cwd)
+
+	case editorDoneMsg:
+		if msg.err != nil {
+			m.notice("editor error: " + msg.err.Error())
+			return m, nil
+		}
+		m.input.SetValue(msg.text)
+		m.input.MoveToEnd()
+		m.updateCompletions()
+		return m, nil
+
 	case tickMsg:
-		if m.busy || m.attaching != "" || m.pick.loading {
+		if m.busy || m.attaching != "" || m.pick.loading || m.hasActiveShell() {
 			return m, tick()
 		}
 		return m, nil
@@ -590,21 +799,72 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case turnDoneMsg:
 		m.busy = false
+		m.cancelling = false
 		m.input.Placeholder = defaultPlaceholder
 		m.finalizeText()
-		if msg.err != nil && !strings.Contains(msg.err.Error(), "cancelled") {
+
+		cancelled := msg.res.StopReason == "cancelled" || (msg.err != nil && strings.Contains(strings.ToLower(msg.err.Error()), "cancel"))
+		usage := msg.res.Usage
+		if usage == nil || usage.Empty() {
+			usage = m.turnUsage
+		}
+		toolCount, thoughtCount, hadEdits := m.countCurrentTurnWork()
+		agentLabel := "antigravity"
+		if m.agentInfo.Name != "" && !strings.Contains(strings.ToLower(m.agentInfo.Name), "antigravity") {
+			agentLabel = m.agentInfo.Name
+		}
+
+		if msg.err != nil && !cancelled {
 			m.blocks = append(m.blocks, &block{kind: bkError, text: msg.err.Error()})
 		} else {
+			stop := msg.res.StopReason
+			if cancelled && stop == "" {
+				stop = "cancelled"
+			}
 			m.blocks = append(m.blocks, &block{
-				kind:    bkTurn,
-				agent:   "antigravity",
-				model:   m.cfgName("model"),
-				started: msg.started,
-				ended:   time.Now(),
+				kind:         bkTurn,
+				agent:        agentLabel,
+				model:        m.cfgName("model"),
+				started:      msg.started,
+				ended:        time.Now(),
+				usage:        usage,
+				stopReason:   stop,
+				toolCount:    toolCount,
+				thoughtCount: thoughtCount,
 			})
 		}
+		m.turnUsage = nil
 		m.follow = true
-		return m, m.prefetchSessions("cwd")
+
+		// Ring gentle terminal bell if a long turn (>= 8s) completed cleanly.
+		if !cancelled && os.Getenv("AGYTUI_NO_BELL") == "" && !msg.started.IsZero() && time.Since(msg.started) >= 8*time.Second {
+			if tty, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0); err == nil {
+				_, _ = tty.WriteString("\a")
+				_ = tty.Close()
+			}
+		}
+
+		var cmds []tea.Cmd
+		if cmd := m.prefetchSessions("cwd"); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if hadEdits {
+			if cmd := indexFilesCmd(m.cwd); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			if cmd := gitBranchCmd(m.cwd); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		// Auto-dispatch next queued follow-up prompt when turn completed normally.
+		if !cancelled && msg.err == nil && len(m.queue) > 0 {
+			next := m.queue[0]
+			m.queue = m.queue[1:]
+			if cmd := m.submit(next); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		return m, tea.Batch(cmds...)
 
 	case configDoneMsg:
 		if msg.err != nil {
@@ -646,6 +906,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.groups = map[string]bool{}
 		m.used, m.size = 0, 0
 		m.cost = ""
+		m.turnUsage = nil
+		m.queue = nil
+		m.cancelling = false
 		m.notice("started a new session " + shortID(m.sessionID))
 		return m, m.prefetchSessions("cwd")
 
@@ -702,7 +965,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		normalized = strings.ReplaceAll(normalized, "\r", "\n")
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(tea.PasteMsg{Content: normalized})
-		m.updatePalette()
+		m.updateCompletions()
 		return m, cmd
 
 	case tea.KeyPressMsg:
@@ -834,9 +1097,21 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c":
 		return m, tea.Quit
 	case "esc":
+		if len(m.mentions) > 0 {
+			m.mentions = nil
+			m.msel = 0
+			return m, nil
+		}
+		if len(m.prompt) > 0 {
+			m.prompt = nil
+			m.psel = 0
+			return m, nil
+		}
 		if m.busy {
-			m.c.Notify("session/cancel", map[string]any{"sessionId": m.sessionID})
-			m.notice("interrupt requested")
+			if !m.cancelling {
+				m.cancelling = true
+				m.c.Notify("session/cancel", map[string]any{"sessionId": m.sessionID})
+			}
 			return m, nil
 		}
 		if m.input.Value() != "" {
@@ -844,31 +1119,48 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.input.SetHeight(1)
 			m.prompt = nil
 			m.psel = 0
+			m.mentions = nil
+			m.msel = 0
+			m.histIdx = -1
+			return m, nil
+		}
+		if len(m.queue) > 0 {
+			m.queue = nil
+			m.notice("cleared queued prompts")
 			return m, nil
 		}
 		return m, nil
 	case "enter":
+		if len(m.mentions) > 0 {
+			m.applyMention(true)
+			return m, nil
+		}
 		if len(m.prompt) > 0 && m.input.Value() != m.prompt[m.psel] {
 			picked := m.prompt[m.psel]
 			m.input.SetValue(picked)
 			m.input.CursorEnd()
 			m.prompt = nil
 			m.psel = 0
-			if !m.busy && m.attaching == "" && isBuiltInSlash(picked) {
+			if m.attaching == "" && isBuiltInSlash(picked) {
 				return m, m.submitInput()
 			}
 			return m, nil
 		}
 		if m.continueBackslash() {
-			m.updatePalette()
+			m.updateCompletions()
 			return m, nil
 		}
 		m.prompt = nil
-		if m.busy || m.attaching != "" {
+		m.mentions = nil
+		if m.attaching != "" {
 			return m, nil
 		}
 		return m, m.submitInput()
 	case "tab":
+		if len(m.mentions) > 0 {
+			m.applyMention(true)
+			return m, nil
+		}
 		if len(m.prompt) > 0 {
 			m.input.SetValue(m.prompt[m.psel] + " ")
 			m.prompt = nil
@@ -881,6 +1173,13 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "up":
+		if len(m.mentions) > 0 {
+			m.msel--
+			if m.msel < 0 {
+				m.msel = len(m.mentions) - 1
+			}
+			return m, nil
+		}
 		if len(m.prompt) > 0 {
 			m.psel--
 			if m.psel < 0 {
@@ -893,6 +1192,30 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.input, cmd = m.input.Update(msg)
 			return m, cmd
 		}
+		// When prompts are queued and composer is empty, Up pops the last queued
+		// prompt back into the composer for quick editing.
+		if m.input.Value() == "" && len(m.queue) > 0 {
+			last := m.queue[len(m.queue)-1]
+			m.queue = m.queue[:len(m.queue)-1]
+			m.input.SetValue(last)
+			m.input.MoveToEnd()
+			m.updateCompletions()
+			return m, nil
+		}
+		// Prompt history navigation when at bottom of transcript and composer is
+		// empty (or already browsing history).
+		if len(m.history) > 0 && (m.histIdx >= 0 || (m.input.Value() == "" && m.follow)) {
+			if m.histIdx < 0 {
+				m.histDraft = m.input.Value()
+				m.histIdx = len(m.history) - 1
+			} else if m.histIdx > 0 {
+				m.histIdx--
+			}
+			m.input.SetValue(m.history[m.histIdx])
+			m.input.MoveToEnd()
+			m.updateCompletions()
+			return m, nil
+		}
 		m.follow = false
 		m.scroll--
 		if m.scroll < 0 {
@@ -900,6 +1223,10 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "down":
+		if len(m.mentions) > 0 {
+			m.msel = (m.msel + 1) % len(m.mentions)
+			return m, nil
+		}
 		if len(m.prompt) > 0 {
 			m.psel = (m.psel + 1) % len(m.prompt)
 			return m, nil
@@ -908,6 +1235,19 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(msg)
 			return m, cmd
+		}
+		if m.histIdx >= 0 {
+			if m.histIdx < len(m.history)-1 {
+				m.histIdx++
+				m.input.SetValue(m.history[m.histIdx])
+			} else {
+				m.histIdx = -1
+				m.input.SetValue(m.histDraft)
+				m.histDraft = ""
+			}
+			m.input.MoveToEnd()
+			m.updateCompletions()
+			return m, nil
 		}
 		m.scroll++
 		m.clampScrollBottom()
@@ -926,6 +1266,18 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+o":
 		m.toggleAll()
 		return m, nil
+	case "ctrl+t":
+		m.showThinking = !m.showThinking
+		if m.showThinking {
+			m.notice("thinking traces → expanded")
+		} else {
+			m.notice("thinking traces → collapsed")
+		}
+		return m, nil
+	case "ctrl+y":
+		return m, m.copyLastResponse()
+	case "ctrl+g":
+		return m, m.openExternalEditor()
 	case "ctrl+l":
 		m.blocks = nil
 		m.groups = map[string]bool{}
@@ -933,9 +1285,10 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	m.histIdx = -1
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
-	m.updatePalette()
+	m.updateCompletions()
 	return m, cmd
 }
 
@@ -975,21 +1328,76 @@ func (m *model) handlePermKey(k string) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) finalizeText() {
+	now := time.Now()
 	for _, b := range m.blocks {
 		if b.kind == bkText || b.kind == bkThought || b.kind == bkUser {
+			if b.streaming && b.kind == bkThought && b.ended.IsZero() {
+				b.ended = now
+			}
 			b.streaming = false
 		}
 		if b.kind == bkTool && (b.status == "in_progress" || b.status == "pending") {
 			b.status = "completed"
-			b.ended = time.Now()
+			if b.ended.IsZero() {
+				b.ended = now
+			}
 		}
 	}
+}
+
+func (m *model) finalizeStreamingThoughts() {
+	now := time.Now()
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		b := m.blocks[i]
+		if b.kind == bkThought && b.streaming {
+			b.streaming = false
+			if b.ended.IsZero() {
+				b.ended = now
+			}
+		}
+		if b.kind == bkUser || b.kind == bkTurn {
+			break
+		}
+	}
+}
+
+func (m *model) countCurrentTurnWork() (tools, thoughts int, hadEdits bool) {
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		b := m.blocks[i]
+		if b.kind == bkUser || b.kind == bkTurn {
+			break
+		}
+		switch b.kind {
+		case bkTool:
+			if strings.HasPrefix(b.id, "shell-") {
+				continue
+			}
+			tools++
+			switch strings.ToLower(b.toolKind) {
+			case "edit", "write", "delete", "move", "execute":
+				hadEdits = true
+			}
+		case bkThought:
+			thoughts++
+		}
+	}
+	return tools, thoughts, hadEdits
 }
 
 // ---------- event handling ----------
 
 func (m *model) handleEvent(e Event) []tea.Cmd {
 	var cmds []tea.Cmd
+	if e.Exit != nil {
+		m.busy = false
+		m.cancelling = false
+		m.attaching = ""
+		m.input.Placeholder = defaultPlaceholder
+		m.finalizeText()
+		m.blocks = append(m.blocks, &block{kind: bkError, text: "agent exited: " + e.Exit.Error()})
+		m.follow = true
+		return cmds
+	}
 	if e.Perm != nil {
 		m.perms = append(m.perms, *e.Perm)
 		return cmds
@@ -1021,30 +1429,53 @@ func (m *model) applyUpdate(u acp.Update) {
 		}
 	case "agent_message_chunk":
 		if t := u.Text(); t != "" {
+			m.finalizeStreamingThoughts()
 			b := m.textBlock(bkText)
 			b.text += t
 		}
 	case "agent_thought_chunk":
 		if t := u.Text(); t != "" {
 			b := m.textBlock(bkThought)
+			if b.started.IsZero() {
+				b.started = time.Now()
+			}
 			b.text += t
 		}
 	case "tool_call":
+		m.finalizeStreamingThoughts()
 		b := m.toolBlock(u.ToolCallID)
-		b.title = u.Title
-		b.toolKind = u.Kind
-		b.status = u.Status
+		if u.Title != "" {
+			b.title = u.Title
+		}
+		if u.Name != "" {
+			b.toolName = u.Name
+		}
+		if u.Kind != "" {
+			b.toolKind = u.Kind
+		}
+		if u.Status != "" {
+			b.status = u.Status
+		}
 		if b.status == "" {
 			b.status = "pending"
 		}
 		if b.started.IsZero() {
 			b.started = time.Now()
 		}
+		if s := summarizeToolArgs(u, m.cwd); s != "" {
+			b.argsSummary = s
+		}
+		if locs := shortLocations(u.Locations, m.cwd); len(locs) > 0 {
+			b.locations = locs
+		}
 		m.addToolContent(b, u)
 	case "tool_call_update":
 		b := m.toolBlock(u.ToolCallID)
 		if u.Title != "" {
 			b.title = u.Title
+		}
+		if u.Name != "" {
+			b.toolName = u.Name
 		}
 		if u.Kind != "" {
 			b.toolKind = u.Kind
@@ -1054,6 +1485,12 @@ func (m *model) applyUpdate(u acp.Update) {
 			if u.Status == "completed" || u.Status == "failed" {
 				b.ended = time.Now()
 			}
+		}
+		if s := summarizeToolArgs(u, m.cwd); s != "" && b.argsSummary == "" {
+			b.argsSummary = s
+		}
+		if locs := shortLocations(u.Locations, m.cwd); len(locs) > 0 {
+			b.locations = locs
 		}
 		m.addToolContent(b, u)
 	case "plan":
@@ -1078,6 +1515,11 @@ func (m *model) applyUpdate(u acp.Update) {
 		}
 	case "available_commands_update":
 		m.commands = u.Commands
+	case "config_option_update":
+		if len(u.ConfigOptions) > 0 {
+			m.cfg = u.ConfigOptions
+			m.refreshConfigValues()
+		}
 	case "current_mode_update":
 		if u.ModeID != "" {
 			m.mode = u.ModeID
@@ -1088,9 +1530,14 @@ func (m *model) applyUpdate(u acp.Update) {
 			}
 		}
 	case "usage_update":
-		m.used, m.size = u.Used, u.Size
+		if u.Used > 0 || u.Size > 0 {
+			m.used, m.size = u.Used, u.Size
+		}
 		if u.Cost != nil {
 			m.cost = fmt.Sprintf("%.2f %s", u.Cost.Amount, u.Cost.Currency)
+		}
+		if tu := u.TurnUsage(); tu != nil && !tu.Empty() {
+			m.turnUsage = tu
 		}
 	}
 }
@@ -1104,6 +1551,9 @@ func (m *model) textBlock(kind blockKind) *block {
 		break
 	}
 	b := &block{kind: kind, streaming: true}
+	if kind == bkThought {
+		b.started = time.Now()
+	}
 	m.blocks = append(m.blocks, b)
 	return b
 }
@@ -1122,25 +1572,58 @@ func (m *model) toolBlock(id string) *block {
 }
 
 func (m *model) addToolContent(b *block, u acp.Update) {
+	addedStructured := false
 	for _, c := range u.ToolContents() {
 		switch c.Type {
 		case "diff":
+			addedStructured = true
 			if c.Path != "" {
-				b.detail = append(b.detail, detailLine{kind: "hdr", text: c.Path})
+				b.detail = append(b.detail, detailLine{kind: "hdr", text: relToCwd(c.Path, m.cwd)})
 			}
 			if c.OldText != nil {
-				for _, l := range capLines(strings.Split(strings.TrimRight(*c.OldText, "\n"), "\n"), 20) {
+				for _, l := range capLines(strings.Split(strings.TrimRight(*c.OldText, "\n"), "\n"), 24) {
 					b.detail = append(b.detail, detailLine{kind: "del", text: "- " + l})
 				}
 			}
 			if c.NewText != nil {
-				for _, l := range capLines(strings.Split(strings.TrimRight(*c.NewText, "\n"), "\n"), 20) {
+				for _, l := range capLines(strings.Split(strings.TrimRight(*c.NewText, "\n"), "\n"), 24) {
 					b.detail = append(b.detail, detailLine{kind: "add", text: "+ " + l})
 				}
 			}
 		case "content":
-			if c.Content != nil && c.Content.Text != "" {
-				for _, l := range capLines(trimBlank(strings.Split(c.Content.Text, "\n")), 8) {
+			if c.Content != nil {
+				txt := c.Content.Text
+				if txt == "" && c.Content.Resource != nil {
+					txt = c.Content.Resource.Text
+				}
+				if txt == "" && c.Content.URI != "" {
+					txt = c.Content.URI
+				}
+				if txt != "" {
+					addedStructured = true
+					for _, l := range capLines(trimBlank(strings.Split(txt, "\n")), 16) {
+						b.detail = append(b.detail, detailLine{kind: "code", text: l})
+					}
+				}
+			}
+		case "terminal":
+			if c.TerminalID != "" {
+				addedStructured = true
+				b.detail = append(b.detail, detailLine{kind: "cmd", text: "terminal " + c.TerminalID})
+			}
+		}
+	}
+	if addedStructured {
+		b.hasContent = true
+		return
+	}
+	// agy acp frequently places tool output in rawOutput rather than structured content.
+	if !b.hasContent {
+		if raw := u.OutputText(); raw != "" {
+			lines := capLines(trimBlank(strings.Split(raw, "\n")), 16)
+			if len(lines) > 0 {
+				b.detail = nil // replace any earlier partial rawOutput snapshot
+				for _, l := range lines {
 					b.detail = append(b.detail, detailLine{kind: "code", text: l})
 				}
 			}
@@ -1251,12 +1734,16 @@ func (m *model) modeBadgeStyle() lipgloss.Style {
 }
 
 func (m *model) splash(w, bh int) []string {
-	cardW := min(max(w-4, 24), 60)
+	cardW := min(max(w-4, 24), 62)
 	inner := max(cardW-4, 16)
 
 	var blockLines []string
 	// OpenCode-inspired centered wordmark
-	logo := stBoldAcc.Render("agytui") + stFaint.Render("  ·  antigravity")
+	sub := "antigravity"
+	if m.agentInfo.Version != "" {
+		sub += " " + m.agentInfo.Version
+	}
+	logo := stBoldAcc.Render("agytui") + stFaint.Render("  ·  "+sub)
 	blockLines = append(blockLines, centerLine(logo, m.width))
 	blockLines = append(blockLines, "")
 
@@ -1282,7 +1769,11 @@ func (m *model) splash(w, bh int) []string {
 	if m.tier != "" {
 		rows = append(rows, kv("account", m.tier))
 	}
-	rows = append(rows, kv("folder", shortPath(m.cwd, max(inner-10, 6))))
+	folder := shortPath(m.cwd, max(inner-10, 6))
+	if m.branch != "" {
+		folder = shortPath(m.cwd, max(inner-14-len(m.branch), 10)) + "  ⎇ " + m.branch
+	}
+	rows = append(rows, kv("folder", folder))
 
 	rail := stUserRail.Render("┃")
 	leftPad := strings.Repeat(" ", max((m.width-cardW-1)/2, 0))
@@ -1294,10 +1785,11 @@ func (m *model) splash(w, bh int) []string {
 	blockLines = append(blockLines, "")
 
 	hints := stFaint.Render("/resume") + stDim.Render(" sessions  ·  ") +
-		stFaint.Render("/model") + stDim.Render(" switch  ·  ") +
-		stFaint.Render("/help") + stDim.Render(" commands")
-	if m.width < 52 {
-		hints = stFaint.Render("/resume · /model · /help")
+		stFaint.Render("@file") + stDim.Render(" mention  ·  ") +
+		stFaint.Render("!cmd") + stDim.Render(" shell  ·  ") +
+		stFaint.Render("/help")
+	if m.width < 58 {
+		hints = stFaint.Render("/resume · @file · !cmd · /help")
 	}
 	blockLines = append(blockLines, centerLine(hints, m.width))
 
@@ -1329,27 +1821,37 @@ func (m *model) headerView() string {
 		name = shortID(m.sessionID)
 	}
 
-	var status string
-	switch {
-	case m.attaching != "":
-		status = shimmer("● opening", stPanelAccent.Render, stPanelBold.Render)
-	case m.busy:
-		status = shimmer("● working", stPanelAccent.Render, stPanelBold.Render)
-	default:
-		status = stPanelGreen.Render("● ") + stPanelFaint.Render("ready")
+	// Working/thinking status lives inline in the transcript directly below the
+	// latest chat item — never pinned to the top-right corner. The header stays
+	// calm and displays only session title, git branch, and context pressure.
+	var rightParts []string
+	if m.branch != "" && w >= 66 {
+		rightParts = append(rightParts, stPanelCyan.Render("⎇ "+truncateTo(m.branch, 22)))
 	}
-
-	right1 := status
-	if m.size > 0 && w >= 52 {
+	if m.size > 0 && w >= 48 {
 		pct := (m.used * 100) / m.size
-		ctxTxt := stPanelFaint.Render(fmt.Sprintf("%s · %d%%", fmtTokens(m.used), pct))
-		right1 = ctxTxt + stPanelFaint.Render("   ") + status
+		ctxSt := stPanelFaint
+		switch {
+		case pct >= 85:
+			ctxSt = stPanelRed.Bold(true)
+		case pct >= 65:
+			ctxSt = stPanelYellow
+		}
+		rightParts = append(rightParts, ctxSt.Render(fmt.Sprintf("%s · %d%%", fmtTokens(m.used), pct)))
 	}
-	right1 += "  "
+	right1 := ""
+	if len(rightParts) > 0 {
+		right1 = strings.Join(rightParts, stPanelFaint.Render("   ")) + "  "
+	}
 
 	room := max(w-ansi.StringWidth(right1)-14, 6)
 	left1 := "  " + stPanelBoldAc.Render("agytui") + stPanelFaint.Render(" · ") + stPanelBold.Render(truncateTo(name, room))
-	line1 := paintPanel(spread(left1, right1, w), w)
+	var line1 string
+	if right1 != "" {
+		line1 = paintPanel(spread(left1, right1, w), w)
+	} else {
+		line1 = paintPanel(left1, w)
+	}
 
 	// OpenCode-style half-block bottom edge separates the #0b253a bar cleanly
 	// from the #011627 transcript canvas without wasting a full empty row.
@@ -1370,9 +1872,21 @@ func (m *model) composerView() string {
 
 	var rows []string
 
-	// Floating slash autocomplete menu directly above composer when active
+	// Floating slash command or @file mention autocomplete directly above composer.
 	if pal := m.paletteView(outerPad, cardW); len(pal) > 0 {
 		rows = append(rows, pal...)
+	} else if men := m.mentionView(outerPad, cardW); len(men) > 0 {
+		rows = append(rows, men...)
+	}
+
+	// Pinned live plan progress bar when an incomplete plan exists.
+	if planStrip := m.planStripView(outerPad, cardW); len(planStrip) > 0 {
+		rows = append(rows, planStrip...)
+	}
+
+	// Queued follow-up prompt strip while the agent is working.
+	if qStrip := m.queueStripView(outerPad, cardW); len(qStrip) > 0 {
+		rows = append(rows, qStrip...)
 	}
 
 	// Top subtle spacing inside the composer card
@@ -1410,9 +1924,15 @@ func (m *model) composerView() string {
 	var rightMeta string
 	if lc := m.input.LineCount(); lc > 1 {
 		rightMeta = stPanelAccent.Render(fmt.Sprintf("%d lines", lc)) + stPanelFaint.Render(" · enter send")
+	} else if m.cancelling {
+		rightMeta = stPanelYellow.Render("stopping…")
 	} else if m.busy {
-		rightMeta = stPanelAccent.Render("esc interrupt")
-	} else if m.size > 0 && w < 52 {
+		if bodyW >= 54 {
+			rightMeta = stPanelFaint.Render("enter queue · ") + stPanelAccent.Render("esc stop")
+		} else {
+			rightMeta = stPanelAccent.Render("esc stop")
+		}
+	} else if m.size > 0 && w < 48 {
 		rightMeta = stPanelFaint.Render("ctx " + fmtTokens(m.used) + "/" + fmtTokens(m.size))
 	} else {
 		rightMeta = stPanelFaint.Render("shift+enter newline")
@@ -1497,12 +2017,14 @@ func (m *model) footerView() string {
 		hints = []string{"↑↓ move · enter select · type to filter · esc close", "↑↓ · enter select · esc"}
 	case m.pick.open:
 		hints = []string{"↑↓ move · enter open · ^f fork · ^n new · tab folders · esc close", "enter open · ^f fork · esc"}
+	case len(m.mentions) > 0:
+		hints = []string{"↑↓ select file · enter/tab insert · esc dismiss", "enter insert · esc"}
 	case m.attaching != "":
 		hints = []string{"opening session…", "opening…"}
 	case m.busy:
-		hints = []string{"esc interrupt · ctrl+o tools · ↑↓ scroll", "esc stop"}
+		hints = []string{"esc stop · ^t thinking · ^o tools · enter queue", "esc stop · ^t thinking", "esc stop"}
 	default:
-		hints = []string{"/resume sessions · /model switch · /effort level · /help", "/resume · /model · /help", "/help"}
+		hints = []string{"/resume · /model · @file · !cmd · ^g editor · /help", "/resume · /model · /help", "/help"}
 	}
 
 	var leftRaw, leftStyled string
@@ -1533,7 +2055,7 @@ func (m *model) footerView() string {
 	}
 
 	hintStyled := stFaint.Render(hint)
-	if m.focusMode || m.pick.open || m.optPick.open {
+	if m.focusMode || m.pick.open || m.optPick.open || len(m.mentions) > 0 {
 		hintStyled = stAccent.Render(hint)
 	}
 	if m.attaching != "" {
@@ -1544,16 +2066,65 @@ func (m *model) footerView() string {
 
 func (m *model) permView() string {
 	req := m.perms[0]
-	bw := min(max(m.width-4, 24), 72)
+	bw := min(max(m.width-4, 24), 76)
 	inner := max(bw-stModalBox.GetHorizontalFrameSize(), 16)
 
 	var lines []string
-	lines = append(lines, paintPanel(spread(stModalTitle.Render("Permission required"), stModalHint.Render("esc deny"), inner), inner))
+	titleRight := "esc deny"
+	if len(m.perms) > 1 {
+		titleRight = fmt.Sprintf("+%d queued · esc deny", len(m.perms)-1)
+	}
+	lines = append(lines, paintPanel(spread(stModalTitle.Render("Permission required"), stModalHint.Render(titleRight), inner), inner))
 	lines = append(lines, paintPanel(stPanelRule.Render(strings.Repeat("─", inner)), inner))
 	lines = append(lines, paintPanel(stPanelBold.Render(truncateTo(req.ToolCall, inner)), inner))
+
+	metaParts := []string{}
 	if req.Kind != "" {
-		lines = append(lines, paintPanel(stPanelFaint.Render(truncateTo(req.Kind, inner)), inner))
+		metaParts = append(metaParts, req.Kind)
 	}
+	if locs := shortLocations(req.Locations, m.cwd); len(locs) > 0 {
+		metaParts = append(metaParts, strings.Join(locs, ", "))
+	}
+	if len(metaParts) > 0 {
+		lines = append(lines, paintPanel(stPanelFaint.Render(truncateTo(strings.Join(metaParts, " · "), inner)), inner))
+	}
+
+	if summary := req.InputSummary(); summary != "" && summary != req.ToolCall {
+		lines = append(lines, paintPanel(stPanelCyan.Render(truncateTo(summary, inner)), inner))
+	}
+
+	// Render a compact preview of any diff/content attached to the permission request.
+	previewLines := 0
+	for _, c := range req.Content {
+		if previewLines >= 8 {
+			break
+		}
+		if c.Type == "diff" {
+			if c.Path != "" {
+				lines = append(lines, paintPanel(stDiffHdr.Render(truncateTo(relToCwd(c.Path, m.cwd), inner)), inner))
+				previewLines++
+			}
+			if c.OldText != nil {
+				for _, l := range capLines(strings.Split(strings.TrimRight(*c.OldText, "\n"), "\n"), 3) {
+					if previewLines >= 8 {
+						break
+					}
+					lines = append(lines, paintPanel(stDiffDel.Render(truncateTo("- "+l, inner)), inner))
+					previewLines++
+				}
+			}
+			if c.NewText != nil {
+				for _, l := range capLines(strings.Split(strings.TrimRight(*c.NewText, "\n"), "\n"), 3) {
+					if previewLines >= 8 {
+						break
+					}
+					lines = append(lines, paintPanel(stDiffAdd.Render(truncateTo("+ "+l, inner)), inner))
+					previewLines++
+				}
+			}
+		}
+	}
+
 	lines = append(lines, paintPanel("", inner))
 	for i, o := range req.Options {
 		label := o.Name
@@ -1599,7 +2170,14 @@ func (m *model) View() tea.View {
 	v := tea.NewView(m.headerView() + "\n" + body + "\n" + m.composerView() + "\n" + m.footerView())
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
-	v.WindowTitle = "agytui"
+	winTitle := "agytui"
+	if m.title != "" {
+		winTitle += " · " + truncateTo(m.title, 48)
+	}
+	if m.busy {
+		winTitle = "● " + winTitle
+	}
+	v.WindowTitle = winTitle
 	v.BackgroundColor = colBg
 	v.ForegroundColor = colText
 	return v
@@ -1721,18 +2299,25 @@ const helpText = `built-in commands
   /model [name]    switch model
   /mode [name]     default · accept-edits · auto · plan
   /effort [level]  low · medium · high · xhigh
-  /context         show context usage
+  /thinking        toggle expanded thinking traces (or ctrl+t)
+  /copy            copy last assistant response (or ctrl+y)
+  /editor          compose prompt in $EDITOR (or ctrl+g)
+  /context         show context & turn token usage
   /new             start a fresh session
   /clear           clear the screen
   /help            this list
   /quit            exit
 
+inline shortcuts
+  @file            fuzzy-pick a workspace file into your prompt
+  !command         run a local shell command without spending quota
+  queueing         press enter while the agent works to queue a follow-up (↑ pops to edit)
+
 anything else starting with / is sent to the agent,
 so agy's own commands work: /plan /goal /compact /swarm /usage …
+
 keys
-  enter send · shift+enter / alt+enter / ctrl+j / \+enter newline · esc interrupt
-  tab walk tool rows · enter expand · ctrl+o all
-  up/down (multiline cursor or scroll) · pgup/pgdn · wheel scroll
-sessions
-  ↑↓ move · enter open · ^f fork · ^n new · ^r refresh
-  tab include other folders · type to filter · esc close`
+  enter send/queue · shift+enter / alt+enter / ctrl+j / \+enter newline · esc stop/clear
+  tab walk tool/thinking rows · enter expand · ctrl+o toggle all · ctrl+t thinking
+  ctrl+y copy last answer · ctrl+g open $EDITOR · ↑↓ history / multiline / scroll
+  pgup/pgdn · mouse wheel scroll · click a tool/thinking row to expand`

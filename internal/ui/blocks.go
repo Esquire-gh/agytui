@@ -2,9 +2,12 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"agytui/internal/acp"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/glamour/v2"
@@ -26,33 +29,41 @@ const (
 )
 
 type detailLine struct {
-	kind string // "", "add", "del", "hdr", "code"
+	kind string // "", "add", "del", "hdr", "code", "cmd", "loc"
 	text string
 }
 
 type block struct {
 	kind blockKind
 
-	// text blocks
+	// text & thought blocks
 	text      string
 	streaming bool
 	expanded  bool
 
-	// tool blocks
-	id       string
-	title    string
-	toolKind string
-	status   string
-	started  time.Time
-	ended    time.Time
-	detail   []detailLine
+	// tool & thought timing/metadata
+	id          string
+	title       string
+	toolName    string
+	toolKind    string
+	argsSummary string
+	locations   []string
+	status      string
+	started     time.Time
+	ended       time.Time
+	detail      []detailLine
+	hasContent  bool // true if structured content/diff arrived (vs rawOutput fallback)
 
 	// plan blocks
 	entries []*planEntry
 
 	// turn receipt
-	agent string
-	model string
+	agent        string
+	model        string
+	usage        *acp.TurnUsage
+	stopReason   string
+	toolCount    int
+	thoughtCount int
 
 	// render cache for finished text
 	cache      string
@@ -75,7 +86,7 @@ func (b *block) hasBody() bool {
 	if b.kind == bkThought {
 		return strings.TrimSpace(b.text) != ""
 	}
-	return len(b.detail) > 0
+	return len(b.detail) > 0 || len(b.locations) > 0 || b.argsSummary != ""
 }
 
 // ---------- markdown ----------
@@ -426,8 +437,22 @@ var toolGlyph = map[string]string{
 	"switch":  "⇄",
 }
 
+func (b *block) displayTitle() string {
+	t := strings.TrimSpace(b.title)
+	if t != "" {
+		return t
+	}
+	if b.toolName != "" {
+		return b.toolName
+	}
+	if b.toolKind != "" {
+		return b.toolKind
+	}
+	return "tool"
+}
+
 func (b *block) renderTool(width int, expanded, focused bool) []string {
-	g := toolGlyph[b.toolKind]
+	g := toolGlyph[strings.ToLower(b.toolKind)]
 	if g == "" {
 		g = toolGlyph["default"]
 	}
@@ -440,11 +465,16 @@ func (b *block) renderTool(width int, expanded, focused bool) []string {
 		glyph = stGreen.Render("✓")
 		titleStyle = stDim
 		if !b.started.IsZero() && !b.ended.IsZero() {
-			meta = stToolMeta.Render(" · " + shortDur(b.ended.Sub(b.started)))
+			if d := b.ended.Sub(b.started); d >= 10*time.Millisecond {
+				meta = stToolMeta.Render(" · " + shortDur(d))
+			}
 		}
 	case "failed":
 		glyph = stRed.Render("✗")
 		titleStyle = stRed
+		if !b.started.IsZero() && !b.ended.IsZero() {
+			meta = stToolMeta.Render(" · " + shortDur(b.ended.Sub(b.started)))
+		}
 	case "in_progress", "pending":
 		glyph = stAccent.Render(spin())
 		titleStyle = stToolLive
@@ -456,6 +486,19 @@ func (b *block) renderTool(width int, expanded, focused bool) []string {
 		titleStyle = stBoldText
 	}
 
+	// Build a crisp inline subtitle if argsSummary or first location adds context
+	// not already visible in the title.
+	title := b.displayTitle()
+	sub := ""
+	if b.argsSummary != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(b.argsSummary)) {
+		sub = " " + stFaint.Render(truncateTo(b.argsSummary, max(width/2, 16)))
+	} else if len(b.locations) > 0 {
+		loc := b.locations[0]
+		if !strings.Contains(title, filepath.Base(strings.Split(loc, ":")[0])) {
+			sub = " " + stLocPath.Render(loc)
+		}
+	}
+
 	tail := ""
 	if b.hasBody() {
 		if expanded {
@@ -465,15 +508,20 @@ func (b *block) renderTool(width int, expanded, focused bool) []string {
 		}
 	}
 
-	line := fitRow(glyph+" ", titleStyle.Render(b.title)+meta, tail, width)
+	line := fitRow(glyph+" ", titleStyle.Render(title)+sub+meta, tail, width)
 	lines := []string{line}
 
-	if expanded || b.status == "failed" {
+	switch {
+	case expanded || b.status == "failed":
 		limit := -1
 		if !expanded {
-			limit = 3
+			limit = 4
 		}
-		lines = append(lines, b.detailLines(max(width-2, 12), limit)...)
+		lines = append(lines, b.toolBodyLines(max(width-2, 12), limit)...)
+	case (b.status == "in_progress" || b.status == "pending") && len(b.detail) > 0:
+		// While a tool is actively streaming output, show the latest 2 lines
+		// right underneath so long commands/searches feel alive.
+		lines = append(lines, b.liveTailLines(max(width-2, 12), 2)...)
 	}
 	return lines
 }
@@ -492,14 +540,28 @@ func (b *block) renderThought(width int, expanded, focused bool) []string {
 	}
 	glyph := stPurple.Render("✻")
 
-	head := "Thought"
-	tail := ""
+	var head, meta, tail string
 	if b.streaming {
-		head = "Thinking"
-		tail = stAccent.Render("  " + spin())
+		head = shimmer("Thinking", stPurple.Render, stPurpleLit.Render)
+		if !b.started.IsZero() {
+			if d := time.Since(b.started); d >= time.Second {
+				meta = stToolMeta.Render(" · " + shortDur(d))
+			}
+		}
+		if expanded {
+			tail = stDisclose.Render("  ▾")
+		} else {
+			tail = stPurple.Render("  " + spin())
+		}
 	} else {
+		head = titleStyle.Render("Thought")
 		if s := thoughtTitle(t); s != "" {
-			head += ": " + s
+			head = titleStyle.Render("Thought: " + s)
+		}
+		if !b.started.IsZero() && !b.ended.IsZero() {
+			if d := b.ended.Sub(b.started); d >= 100*time.Millisecond {
+				meta = stToolMeta.Render(" · " + shortDur(d))
+			}
 		}
 		if expanded {
 			tail = stDisclose.Render("  ▾")
@@ -508,26 +570,96 @@ func (b *block) renderThought(width int, expanded, focused bool) []string {
 		}
 	}
 
-	line := fitRow(glyph+" ", titleStyle.Render(head), tail, width)
+	line := fitRow(glyph+" ", head+meta, tail, width)
 	lines := []string{line}
+
+	// Expanded thought: full wrapped prose with a soft purple rail on Night Owl panel.
+	// Streaming collapsed thought: show a live 4-line tail preview so reasoning is legible
+	// in real time without flooding the transcript.
 	if expanded {
 		boxW := max(width-4, 10)
-		bar := stRule.Render("│")
+		bar := stThoughtRail.Render("┃")
 		for _, l := range wrapText(t, max(boxW-2, 6)) {
 			lines = append(lines, "  "+bar+paintPanel(" "+stPanelDim.Italic(true).Render(l), boxW))
+		}
+	} else if b.streaming {
+		innerW := max(width-5, 10)
+		wrapped := wrapText(t, innerW)
+		// Drop trailing blank lines for a crisp live tail.
+		for len(wrapped) > 0 && strings.TrimSpace(wrapped[len(wrapped)-1]) == "" {
+			wrapped = wrapped[:len(wrapped)-1]
+		}
+		const maxPreview = 4
+		skipped := 0
+		if len(wrapped) > maxPreview {
+			skipped = len(wrapped) - maxPreview
+			wrapped = wrapped[len(wrapped)-maxPreview:]
+		}
+		bar := stThoughtRail.Render("│")
+		if skipped > 0 {
+			lines = append(lines, "  "+bar+" "+stFaint.Italic(true).Render("…"))
+		}
+		for _, l := range wrapped {
+			lines = append(lines, "  "+bar+" "+stThoughtMuted.Render(l))
 		}
 	}
 	return lines
 }
 
+// toolBodyLines renders locations, args summary, and detail lines for an expanded tool.
+func (b *block) toolBodyLines(width, limit int) []string {
+	var items []detailLine
+	if len(b.locations) > 0 {
+		items = append(items, detailLine{kind: "loc", text: strings.Join(b.locations, "  ·  ")})
+	}
+	if b.argsSummary != "" && !b.hasDetailPrefix(b.argsSummary) {
+		kind := "hdr"
+		if strings.ToLower(b.toolKind) == "execute" {
+			kind = "cmd"
+		}
+		items = append(items, detailLine{kind: kind, text: b.argsSummary})
+	}
+	items = append(items, b.detail...)
+	return renderDetailItems(items, width, limit)
+}
+
+func (b *block) hasDetailPrefix(s string) bool {
+	if len(b.detail) == 0 {
+		return false
+	}
+	return strings.Contains(b.detail[0].text, s)
+}
+
+func (b *block) liveTailLines(width, maxLines int) []string {
+	if len(b.detail) == 0 || maxLines <= 0 {
+		return nil
+	}
+	start := max(0, len(b.detail)-maxLines)
+	bar := stRule.Render("│")
+	innerW := max(width-4, 8)
+	var out []string
+	for _, d := range b.detail[start:] {
+		txt := truncateTo(strings.TrimSpace(d.text), innerW)
+		if txt == "" {
+			continue
+		}
+		out = append(out, "  "+bar+" "+stFaint.Render(txt))
+	}
+	return out
+}
+
 func (b *block) detailLines(width, limit int) []string {
+	return renderDetailItems(b.detail, width, limit)
+}
+
+func renderDetailItems(items []detailLine, width, limit int) []string {
 	var out []string
 	n := 0
 	bar := stRule.Render("│")
 	innerW := max(width-3, 8)
-	for _, d := range b.detail {
+	for _, d := range items {
 		if limit >= 0 && n >= limit {
-			rest := len(b.detail) - n
+			rest := len(items) - n
 			if rest > 0 {
 				out = append(out, "  "+bar+paintPanel(" "+stPanelFaint.Render(fmt.Sprintf("… %d more lines", rest)), innerW+1))
 			}
@@ -536,13 +668,9 @@ func (b *block) detailLines(width, limit int) []string {
 		for _, l := range wrapText(d.text, max(innerW-1, 6)) {
 			out = append(out, "  "+bar+styleDetailRow(d.kind, l, innerW+1))
 			n++
-		}
-		if limit >= 0 && n >= limit {
-			rest := len(b.detail) - n
-			if rest > 0 {
-				out = append(out, "  "+bar+paintPanel(" "+stPanelFaint.Render(fmt.Sprintf("… %d more lines", rest)), innerW+1))
+			if limit >= 0 && n >= limit {
+				break
 			}
-			break
 		}
 	}
 	return out
@@ -562,6 +690,10 @@ func styleDetailRow(kind, s string, width int) string {
 		return stDiffDel.Render(padded)
 	case "hdr":
 		return stDiffHdr.Render(padded)
+	case "cmd":
+		return stCmdLine.Render(padded)
+	case "loc":
+		return stPanelAccent.Render(padded)
 	case "code":
 		return stCode.Render(padded)
 	default:
@@ -570,16 +702,42 @@ func styleDetailRow(kind, s string, width int) string {
 }
 
 func (b *block) renderPlan(width int) []string {
-	lines := []string{stSecondary.Bold(true).Render("☰ Plan")}
+	if len(b.entries) == 0 {
+		return nil
+	}
+	done := 0
 	for _, e := range b.entries {
+		if e.status == "completed" {
+			done++
+		}
+	}
+	pct := (done * 100) / len(b.entries)
+	boxW := max(width-2, 16)
+	bar := stSecondary.Render("┃")
+
+	headerLeft := stPanelCyan.Bold(true).Render("☰ Plan")
+	headerRight := stPanelFaint.Render(fmt.Sprintf("%d/%d · %d%% ", done, len(b.entries), pct))
+	lines := []string{bar + paintPanel(" "+spread(headerLeft, headerRight, max(boxW-1, 10)), boxW)}
+
+	innerW := max(boxW-5, 10)
+	for _, e := range b.entries {
+		var icon, text string
 		switch e.status {
 		case "completed":
-			lines = append(lines, "  "+stGreen.Render("✓ ")+stFaint.Strikethrough(true).Render(e.content))
+			icon = stPanelGreen.Render("✓ ")
+			text = stPanelFaint.Strikethrough(true).Render(truncateTo(e.content, innerW))
 		case "in_progress":
-			lines = append(lines, "  "+stAccent.Render("◐ ")+stText.Render(e.content))
+			icon = stPanelAccent.Render(spin() + " ")
+			text = stPanelBold.Render(truncateTo(e.content, innerW))
 		default:
-			lines = append(lines, "  "+stFaint.Render("○ ")+stDim.Render(e.content))
+			icon = stPanelFaint.Render("○ ")
+			text = stPanelDim.Render(truncateTo(e.content, innerW))
 		}
+		prio := ""
+		if strings.EqualFold(e.priority, "high") && e.status != "completed" {
+			prio = " " + stPanelYellow.Render("!")
+		}
+		lines = append(lines, bar+paintPanel("  "+icon+text+prio, boxW))
 	}
 	return lines
 }
@@ -592,7 +750,8 @@ func (b *block) renderError(width int) []string {
 	return prefixLines(wrapText(b.text, max(width-2, 8)), stRed.Bold(true).Render("! "), stRed.Render("  "))
 }
 
-// renderTurn is the OpenCode-style AssistantFooter receipt at the end of a turn.
+// renderTurn is the OpenCode-style AssistantFooter receipt at the end of a turn,
+// enriched with Antigravity turn token usage and stop reason when reported.
 func (b *block) renderTurn(width int) []string {
 	parts := []string{}
 	if b.agent != "" {
@@ -604,8 +763,78 @@ func (b *block) renderTurn(width int) []string {
 	if d := b.ended.Sub(b.started); d > 0 {
 		parts = append(parts, stFaint.Render(shortDur(d)))
 	}
+	if b.toolCount > 0 {
+		parts = append(parts, stFaint.Render(fmt.Sprintf("%d %s", b.toolCount, plural(b.toolCount, "step", "steps"))))
+	}
+	if b.usage != nil && !b.usage.Empty() {
+		var uParts []string
+		if b.usage.InputTokens > 0 || b.usage.OutputTokens > 0 {
+			uParts = append(uParts, fmt.Sprintf("↑%s ↓%s", fmtTokens(b.usage.InputTokens), fmtTokens(b.usage.OutputTokens)))
+		}
+		if b.usage.ThoughtTokens > 0 {
+			uParts = append(uParts, "✻"+fmtTokens(b.usage.ThoughtTokens))
+		}
+		if b.usage.CachedReadTokens > 0 && b.usage.InputTokens > 0 {
+			if pct := (b.usage.CachedReadTokens * 100) / b.usage.InputTokens; pct > 0 {
+				uParts = append(uParts, fmt.Sprintf("%d%% cached", min(pct, 100)))
+			}
+		}
+		if len(uParts) > 0 {
+			parts = append(parts, stFaint.Render(strings.Join(uParts, " · ")))
+		}
+	}
+	if b.stopReason != "" && b.stopReason != "end_turn" {
+		badge := stYellow.Render(b.stopReason)
+		if b.stopReason == "cancelled" {
+			badge = stFaint.Render("interrupted")
+		}
+		parts = append(parts, badge)
+	}
 	sep := stFaint.Render(" · ")
-	return []string{stAccent.Render("▣ ") + strings.Join(parts, sep)}
+	line := stAccent.Render("▣ ") + strings.Join(parts, sep)
+	return []string{ansi.Truncate(line, width, "…")}
+}
+
+// renderActivity renders the inline working / thinking status row directly in
+// the transcript stream beneath the latest item.
+func renderActivity(phase, detail string, elapsed time.Duration, usage *acp.TurnUsage, purple bool, width int) string {
+	dot := stActivityDot.Render(spin())
+	label := shimmer(phase, stAccent.Render, stActivityLit.Render)
+	if purple {
+		dot = stPurple.Render(spin())
+		label = shimmer(phase, stPurple.Render, stPurpleLit.Render)
+	}
+
+	var meta []string
+	if detail != "" && width >= 44 {
+		meta = append(meta, stDim.Render(truncateTo(detail, max(width/3, 14))))
+	}
+	if elapsed >= 100*time.Millisecond {
+		meta = append(meta, stFaint.Render(shortDur(elapsed)))
+	}
+	if usage != nil && !usage.Empty() && width >= 62 {
+		if usage.ThoughtTokens > 0 {
+			meta = append(meta, stPurple.Render("✻"+fmtTokens(usage.ThoughtTokens)))
+		}
+		if usage.OutputTokens > 0 {
+			meta = append(meta, stFaint.Render("↓"+fmtTokens(usage.OutputTokens)))
+		}
+	}
+
+	sep := stFaint.Render(" · ")
+	left := dot + " " + label
+	if len(meta) > 0 {
+		left += sep + strings.Join(meta, sep)
+	}
+
+	hint := ""
+	if width >= 54 {
+		hint = stFaint.Render("  esc to stop")
+	}
+	if ansi.StringWidth(left)+ansi.StringWidth(hint) > width {
+		hint = ""
+	}
+	return ansi.Truncate(left+hint, width, "…")
 }
 
 // ---------- helpers ----------

@@ -74,18 +74,15 @@ func debugf(format string, args ...any) {
 
 func listSessionsCmd(c *acp.Client, cwd string) tea.Cmd {
 	scope := "all"
-	params := map[string]any{}
 	if cwd != "" {
 		scope = "cwd"
-		params["cwd"] = cwd
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		var res acp.ListSessionsResult
-		err := c.Call(ctx, "session/list", params, &res)
-		debugf("session/list scope=%s returned %d sessions err=%v", scope, len(res.Sessions), err)
-		return sessionsMsg{scope: scope, sessions: res.Sessions, err: err}
+		sessions, err := c.ListAllSessions(ctx, cwd)
+		debugf("session/list scope=%s returned %d sessions err=%v", scope, len(sessions), err)
+		return sessionsMsg{scope: scope, sessions: sessions, err: err}
 	}
 }
 
@@ -458,9 +455,16 @@ func (m *model) beginAttach(id string, fork bool) tea.Cmd {
 func (m *model) newSession() tea.Cmd {
 	c := m.c
 	cwd := m.cwd
+	prevID := m.sessionID
+	canClose := m.agentCaps.SupportsClose()
 	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if canClose && prevID != "" {
+			c.CloseSession(ctx, prevID)
+		}
 		var res acp.SessionResult
-		err := c.Call(context.Background(), "session/new", map[string]any{
+		err := c.Call(ctx, "session/new", map[string]any{
 			"cwd": cwd, "mcpServers": []any{},
 		}, &res)
 		if err == nil && res.SessionID == "" {
@@ -482,6 +486,9 @@ func (m *model) finishAttach() {
 	m.commands = nil
 	m.used, m.size = 0, 0
 	m.cost = ""
+	m.turnUsage = nil
+	m.cancelling = false
+	m.queue = nil
 	for _, u := range m.replay {
 		m.applyUpdate(u)
 	}
