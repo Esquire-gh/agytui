@@ -96,6 +96,13 @@ func main() {
 		cwd = wd
 	}
 
+	// Capture and remove OSC7577_TOKEN before spawning any child process
+	// (such as `agy acp` or local shell commands) per OSC 7577 security guidance.
+	resumeToken := os.Getenv("OSC7577_TOKEN")
+	if resumeToken != "" {
+		_ = os.Unsetenv("OSC7577_TOKEN")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -146,7 +153,7 @@ func main() {
 
 	var (
 		sess   acp.SessionResult
-		opts   = []ui.Option{ui.WithInit(initRes)}
+		opts   = []ui.Option{ui.WithInit(initRes), ui.WithResumeToken(resumeToken, agent)}
 		replay []acp.Update
 	)
 	if resume != "" {

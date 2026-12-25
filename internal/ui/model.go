@@ -135,6 +135,12 @@ type model struct {
 	cancelling bool
 	turnStart  time.Time
 
+	// terminal integration (OSC 7501 program status + OSC 7577 program resume)
+	lastTermStatus termStatus
+	osc7577Token   string
+	agentCmd       string
+	lastResumeSID  string
+
 	perms []acp.PermissionRequest
 }
 
@@ -276,6 +282,12 @@ func (m *model) cfgName(id string) string {
 
 func (m *model) Init() tea.Cmd {
 	cmds := []tea.Cmd{textarea.Blink, waitEvent(m.ev)}
+	if cmd := m.reportStatus("idle", "", ""); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if cmd := m.reportResumeCmd(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	if cmd := m.prefetchSessions("cwd"); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
@@ -388,7 +400,7 @@ func (m *model) submitPrompt(text string, images []imageAttachment) tea.Cmd {
 	sid := m.sessionID
 	c := m.c
 	start := m.turnStart
-	return tea.Batch(tick(), func() tea.Msg {
+	return tea.Batch(tick(), m.reportStatus("working", "", ""), func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		debugf("prompt start sid=%s images=%d", sid, len(images))
@@ -416,7 +428,7 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 
 	switch cmd {
 	case "/quit", "/exit", "/q":
-		return true, tea.Quit
+		return true, m.quitCmd()
 	case "/clear":
 		m.blocks = nil
 		m.groups = map[string]bool{}
@@ -885,6 +897,20 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		var cmds []tea.Cmd
+		switch {
+		case msg.err != nil && !cancelled:
+			if cmd := m.reportStatus("error", "", msg.err.Error()); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		case cancelled:
+			if cmd := m.reportStatus("idle", "", ""); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		default:
+			if cmd := m.reportStatus("done", "", m.lastAssistantPreview()); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
 		if cmd := m.prefetchSessions("cwd"); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -951,7 +977,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.attachments = nil
 		m.cancelling = false
 		m.notice("started a new session " + shortID(m.sessionID))
-		return m, m.prefetchSessions("cwd")
+		return m, tea.Batch(m.prefetchSessions("cwd"), m.reportStatus("idle", "", ""), m.reportResumeCmd())
 
 	case sessionsMsg:
 		return m, m.applySessionsMsg(msg)
@@ -977,7 +1003,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.finishAttach()
-		return m, nil
+		return m, tea.Batch(m.reportStatus("idle", "", ""), m.reportResumeCmd())
 
 	case toastClearMsg:
 		if msg.seq == m.toastSeq {
@@ -1146,7 +1172,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.toggleAll()
 			return m, nil
 		case "ctrl+c":
-			return m, tea.Quit
+			return m, m.quitCmd()
 		}
 		m.focusMode = false
 		m.focusKey = ""
@@ -1162,7 +1188,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, m.copyWithToast(txt, "copied")
 			}
 		}
-		return m, tea.Quit
+		return m, m.quitCmd()
 	case "super+c", "cmd+c":
 		if m.input.HasSelection() {
 			return m, m.copyWithToast(m.input.SelectedText(), "copied")
@@ -1449,7 +1475,7 @@ func (m *model) handlePermKey(k string) (tea.Model, tea.Cmd) {
 	}
 	m.c.ResolvePermission(req.ID, optionID)
 	m.perms = m.perms[1:]
-	return m, nil
+	return m, m.reportCurrentStatus()
 }
 
 func (m *model) finalizeText() {
@@ -1521,10 +1547,16 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 		m.finalizeText()
 		m.blocks = append(m.blocks, &block{kind: bkError, text: "agent exited: " + e.Exit.Error()})
 		m.follow = true
+		if cmd := m.reportStatus("error", "", "agent exited: "+e.Exit.Error()); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		return cmds
 	}
 	if e.Perm != nil {
 		m.perms = append(m.perms, *e.Perm)
+		if cmd := m.reportStatus("blocked", "permission", e.Perm.ToolCall); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		return cmds
 	}
 	if e.Update == nil {
@@ -1540,7 +1572,13 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 		cmds = append(cmds, settleAttach(m.attachSeq))
 		return cmds
 	}
+	prevTitle := m.title
 	m.applyUpdate(u)
+	if m.title != prevTitle {
+		if cmd := m.reportCurrentStatus(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
 	return cmds
 }
 
@@ -2307,9 +2345,12 @@ func (m *model) View() tea.View {
 	v := tea.NewView(m.headerView() + "\n" + body + "\n" + m.composerView() + "\n" + m.footerView())
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+	// Keep the window/tab title cleanly equal to the session title (without an
+	// "agytui · " prefix) so terminal workspaces like Herdr's atuin-threads mod
+	// can match the pane directly to its captured Atuin thread and name the tab.
 	winTitle := "agytui"
 	if m.title != "" {
-		winTitle += " · " + truncateTo(m.title, 48)
+		winTitle = truncateTo(m.title, 60)
 	}
 	if m.busy {
 		winTitle = "● " + winTitle

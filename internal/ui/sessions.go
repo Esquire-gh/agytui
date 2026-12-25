@@ -154,12 +154,30 @@ func (m *model) applySessionsMsg(msg sessionsMsg) tea.Cmd {
 		m.scache.cwdReady = true
 	}
 
+	var cmds []tea.Cmd
+	if nextCmd != nil {
+		cmds = append(cmds, nextCmd)
+	}
+	// Backfill session title (e.g. after --resume or async auto-naming) and
+	// re-emit OSC 7501 so Herdr/Atuin Threads match and name the tab right away.
+	if m.title == "" && m.sessionID != "" {
+		for _, s := range sorted {
+			if s.SessionID == m.sessionID && s.Title != "" {
+				m.title = s.Title
+				if cmd := m.reportCurrentStatus(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				break
+			}
+		}
+	}
+
 	if m.pick.open {
 		m.pick.err = ""
 		m.syncPickerFromCache()
 		m.pickRefresh()
 	}
-	return nextCmd
+	return tea.Batch(cmds...)
 }
 
 func (m *model) syncPickerFromCache() {
