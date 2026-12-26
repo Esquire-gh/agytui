@@ -7,8 +7,7 @@ import (
 	ansi "github.com/charmbracelet/x/ansi"
 )
 
-// Theme: OpenCode's exact Night Owl dark surface ramp (#011627 -> #0b253a -> #122e47)
-// matching ~/.config/opencode/cli.json ("theme": {"name": "nightowl"}).
+// Theme: Night Owl dark surface ramp (#011627 -> #0b253a -> #122e47).
 var (
 	colBg           = lipgloss.Color("#011627") // nightOwlBg: full-screen midnight canvas
 	colPanel        = lipgloss.Color("#0B253A") // nightOwlPanel: header, composer, modals, code blocks

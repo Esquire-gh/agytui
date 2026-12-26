@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"agytui/internal/acp"
+	"github.com/Esquire-gh/agytui/internal/acp"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/glamour/v2"

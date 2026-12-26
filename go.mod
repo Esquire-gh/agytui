@@ -1,4 +1,4 @@
-module agytui
+module github.com/Esquire-gh/agytui
 
 go 1.27.5
 

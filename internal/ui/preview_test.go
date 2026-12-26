@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"agytui/internal/acp"
+	"github.com/Esquire-gh/agytui/internal/acp"
 
 	ansi "github.com/charmbracelet/x/ansi"
 )
@@ -34,7 +34,7 @@ func newFakeModel() *model {
 				Options: []acp.ConfigChoice{{Value: "high", Name: "High"}}},
 		},
 	}
-	m := New(nil, ev, sess, "/Users/richardackon/code/agytui")
+	m := New(nil, ev, sess, "/work/agytui")
 	m.width, m.height = 100, 32
 	m.layout()
 	return m

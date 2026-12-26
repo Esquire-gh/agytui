@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"agytui/internal/acp"
+	"github.com/Esquire-gh/agytui/internal/acp"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"

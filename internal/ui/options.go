@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"agytui/internal/acp"
+	"github.com/Esquire-gh/agytui/internal/acp"
 
 	tea "charm.land/bubbletea/v2"
 	ansi "github.com/charmbracelet/x/ansi"
@@ -18,13 +18,13 @@ type optionPicker struct {
 	returnToConfig bool
 	id             string // ACP config option ID ("model", "thought_level", "mode")
 	title          string
-	current string
-	all     []acp.ConfigChoice
-	shown   []acp.ConfigChoice
-	sel     int
-	scroll  int
-	filter  string
-	listTop int // screen row where the first visible option row starts
+	current        string
+	all            []acp.ConfigChoice
+	shown          []acp.ConfigChoice
+	sel            int
+	scroll         int
+	filter         string
+	listTop        int // screen row where the first visible option row starts
 }
 
 func (m *model) openOptions(id string) bool {

@@ -9,7 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"agytui/internal/acp"
+	"github.com/Esquire-gh/agytui/internal/acp"
 )
 
 func TestInlineActivityIndicatorDirectlyUnderLatestItemAndNotInHeader(t *testing.T) {

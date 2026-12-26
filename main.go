@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"agytui/internal/acp"
-	"agytui/internal/ui"
+	"github.com/Esquire-gh/agytui/internal/acp"
+	"github.com/Esquire-gh/agytui/internal/ui"
 
 	tea "charm.land/bubbletea/v2"
 )

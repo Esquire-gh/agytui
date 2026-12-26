@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"agytui/internal/acp"
+	"github.com/Esquire-gh/agytui/internal/acp"
 
 	tea "charm.land/bubbletea/v2"
 	ansi "github.com/charmbracelet/x/ansi"
@@ -135,7 +135,7 @@ func sampleSessions(cwd string) []acp.SessionSummary {
 		{SessionID: "dedea9e6-fd8b-4650-a38d-bf7391bb3384", Cwd: cwd, Title: "Read note.txt contents and size", UpdatedAt: now.Add(-3*time.Hour - 20*time.Minute)},
 		{SessionID: "1e91ddfe-0c91-42e3-82b6-e4f87ba717dc", Cwd: cwd, Title: "List workspace files", UpdatedAt: now.Add(-24 * time.Hour)},
 		{SessionID: "2fe8e883-d09c-4118-8fa1-cd867c23b98b", Cwd: cwd, Title: "Read note.txt contents", UpdatedAt: now.Add(-48 * time.Hour)},
-		{SessionID: "c4e8fae7-f79d-4d9f-a3be-05f5f472c871", Cwd: "/Users/richardackon/campuscore/campuscore", Title: "Say agytui is alive", UpdatedAt: now.Add(-72 * time.Hour)},
+		{SessionID: "c4e8fae7-f79d-4d9f-a3be-05f5f472c871", Cwd: "/work/other-project", Title: "Say agytui is alive", UpdatedAt: now.Add(-72 * time.Hour)},
 	}
 }
 

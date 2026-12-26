@@ -81,14 +81,13 @@ func scanBackgroundCmd(sessionID string, roleHints []string) tea.Cmd {
 }
 
 var (
-	reBgTaskID     = regexp.MustCompile(`Tool is running as a background task with task id:\s*([^\s\r\n]+)`)
-	reBgTaskDesc   = regexp.MustCompile(`Task Description:\s*([^\r\n]+)`)
-	reBgTaskLog    = regexp.MustCompile(`Task logs are available at:\s*([^\s\r\n]+)`)
-	reTaskCancel   = regexp.MustCompile(`Task "([^"]+)" cancelled\.`)
-	reSysSender    = regexp.MustCompile(`sender=([^\s\r\n]+)`)
-	reSubConvID    = regexp.MustCompile(`"conversationId"\s*:\s*"([^"]+)"`)
-	reSubLogURI    = regexp.MustCompile(`"logAbsoluteUri"\s*:\s*"([^"]+)"`)
-	reSubRoleHint  = regexp.MustCompile(`(?i)\bRole:\s*['"]?([^'"\n,)]+)`)
+	reBgTaskID   = regexp.MustCompile(`Tool is running as a background task with task id:\s*([^\s\r\n]+)`)
+	reBgTaskDesc = regexp.MustCompile(`Task Description:\s*([^\r\n]+)`)
+	reBgTaskLog  = regexp.MustCompile(`Task logs are available at:\s*([^\s\r\n]+)`)
+	reTaskCancel = regexp.MustCompile(`Task "([^"]+)" cancelled\.`)
+	reSysSender  = regexp.MustCompile(`sender=([^\s\r\n]+)`)
+	reSubConvID  = regexp.MustCompile(`"conversationId"\s*:\s*"([^"]+)"`)
+	reSubLogURI  = regexp.MustCompile(`"logAbsoluteUri"\s*:\s*"([^"]+)"`)
 )
 
 type transcriptStep struct {
