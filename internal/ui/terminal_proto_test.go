@@ -81,4 +81,13 @@ func TestWindowTitleMatchesSessionTitleWithoutAgytuiPrefix(t *testing.T) {
 	if got := m.View().WindowTitle; got != "● Finish issue #1106 renaming work" {
 		t.Fatalf("busy WindowTitle = %q, want %q", got, "● Finish issue #1106 renaming work")
 	}
+
+	// Long titles must not be truncated with an ellipsis at 60 chars, or exact
+	// title matching against Atuin Threads breaks.
+	m.busy = false
+	longTitle := "Investigate why long Antigravity session titles fail to match in Herdr Active Threads"
+	m.title = longTitle
+	if got := m.View().WindowTitle; got != longTitle {
+		t.Fatalf("long WindowTitle = %q, want %q", got, longTitle)
+	}
 }

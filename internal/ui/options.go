@@ -53,16 +53,14 @@ func (m *model) openOptions(id string) bool {
 		}
 	}
 	if len(choices) == 0 {
-		m.notice("no " + optionCmd(id) + " options advertised")
+		m.toast = "no " + optionCmd(id) + " options advertised"
 		return false
 	}
 	if title == "" {
 		title = optionTitle(id)
 	}
 
-	m.focusMode = false
-	m.focusKey = ""
-	m.pick.open = false
+	m.closeModals()
 	m.optPick = optionPicker{
 		open:    true,
 		id:      id,
@@ -193,7 +191,9 @@ func (m *model) handleOptPickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "ctrl+c":
-		return m, m.quitCmd()
+		m.optPick.open = false
+		m.optPick.returnToConfig = false
+		return m, m.handleCtrlC()
 	case "up", "ctrl+p":
 		m.optPickMove(-1)
 		return m, nil

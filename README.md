@@ -20,7 +20,7 @@ A fast, keyboard- and mouse-friendly terminal UI for Antigravity, built as a ful
 - **Modern coding-agent workflows**:
   - **Image & screenshot paste**: press `ctrl+v` / `cmd+v` to attach a clipboard screenshot (macOS `pngpaste` or zero-dependency `osascript` + `sips`; Linux `wl-paste` / `xclip`), drag & drop image files into the terminal, or run `/image <path>`.
   - **Click, drag-select, copy, cut & paste** in both the chat transcript (drag auto-copies with a transient footer toast; double-click word; triple-click line; right-click copy/paste) and the multiline input box (click places cursor, drag selects, `cmd/ctrl+c` copies selection, `cmd/ctrl+x` cuts, `cmd/ctrl+v` pastes).
-  - **Prompt queueing while busy**: press `enter` while the agent is working to queue follow-up prompts (including attached images); press `↑` on an empty input to pop a queued prompt back to edit.
+  - **Prompt queueing while busy**: press `enter` while the agent is working to queue follow-up prompts (including attached images); press `ctrl+enter` (or `/send`, or click the queue strip) to interrupt and force-send the next queued prompt immediately; press `↑` on an empty input to pop a queued prompt back to edit.
   - **Inline `@file` fuzzy picker**, **`!command` local shell** (runs locally without spending model quota), **prompt history (`↑`/`↓`)**, and **`$EDITOR` handoff (`ctrl+g` / `/editor`)**.
   - **Interactive `/config` modal**: inspect and switch every ACP config option advertised by `agy acp` (model, thinking level, mode, etc.) plus display preferences and advertised capabilities.
 - **Terminal workspace integration**:
@@ -70,27 +70,31 @@ agytui -agent "agy acp"              # override the ACP agent command
 | `/resume [id]` | Fuzzy-search, open, or fork past sessions (`ctrl+f` fork, `ctrl+n` new, `tab` all folders) |
 | `/fork [id]` | Fork the current (or given) session |
 | `/config` | Open interactive configuration modal for all ACP options and display settings |
+| `/usage` | Open account quota modal with real progress bars & reset countdowns (`tab` switches to `/context`, `r` refreshes) |
+| `/context` | Open session context modal with context window progress bar & token breakdown (`tab` switches to `/usage`) |
+| `/tasks` | Open live background subagents & shells modal (`r` refreshes, or click the pinned `⚙` strip) |
 | `/model [name]` | Switch model |
 | `/mode [name]` | Switch approval mode (`default`, `accept-edits`, `auto`, `plan`) |
 | `/effort [level]` | Switch thinking level (`low`, `medium`, `high`, `xhigh`) |
-| `/tasks` | Show running and recent subagents & background shells |
+| `/send [prompt]` | Interrupt the current turn and force-send the next queued prompt (or `ctrl+enter`) |
 | `/image [path]` | Attach an image file or clipboard screenshot (`/image clear` to remove) |
 | `/thinking` | Toggle expanded thinking traces (`ctrl+t`) |
 | `/copy` | Copy active selection or last assistant response (`ctrl+y`) |
 | `/editor` | Compose prompt in `$VISUAL` / `$EDITOR` (`ctrl+g`) |
-| `/context` | Show context window and turn token usage |
 | `/new` | Start a fresh session |
 | `/clear` | Clear the screen |
-| `/help` | Show command & keybinding reference |
+| `/help` | Open scrollable command & keybinding reference modal |
 | `/exit`, `/quit` | Exit `agytui` |
 
-Any other `/command` is forwarded to `agy acp`, so Antigravity's own slash commands and skills (`/plan`, `/goal`, `/compact`, `/swarm`, `/usage`, …) work as well.
+Any other `/command` is forwarded to `agy acp`, so Antigravity's own slash commands and skills (`/plan`, `/goal`, `/compact`, `/swarm`, …) work as well.
 
 ## Keys & mouse
 
 | Input | Action |
 |---|---|
 | `enter` | Send prompt (or queue follow-up while agent is working) |
+| `ctrl+enter` | Interrupt active turn and force-send next queued prompt (or current input) |
+| `ctrl+c` | Copy selection → interrupt active agent (press twice within 2s to exit `agytui`) |
 | `shift+enter`, `alt+enter`, `ctrl+j`, `\`+`enter` | Insert newline |
 | `esc` | Clear selection → dismiss popup → cancel active turn → clear input / attachments |
 | `@file` | Fuzzy-pick a workspace file into your prompt |

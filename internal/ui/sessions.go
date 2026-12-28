@@ -235,13 +235,12 @@ func settleAttach(seq int) tea.Cmd {
 
 func (m *model) openSessions() tea.Cmd {
 	if m.busy {
-		m.notice("wait for the current turn to finish")
-		return nil
+		return m.showToast("wait for the current turn to finish")
 	}
 	if m.attaching != "" {
 		return nil
 	}
-	m.optPick.open = false
+	m.closeModals()
 	m.pick = picker{open: true}
 
 	// Instant path: render cached sessions immediately and refresh in background.
@@ -347,7 +346,8 @@ func (m *model) handlePickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch k {
 	case "ctrl+c":
-		return m, tea.Quit
+		m.closePicker()
+		return m, m.handleCtrlC()
 	case "esc":
 		m.closePicker()
 		return m, nil
@@ -450,15 +450,13 @@ func (m *model) pickWheel(d int) {
 // transcript.
 func (m *model) beginAttach(id string, fork bool) tea.Cmd {
 	if m.busy {
-		m.notice("wait for the current turn to finish")
-		return nil
+		return m.showToast("wait for the current turn to finish")
 	}
 	if m.attaching != "" {
 		return nil
 	}
+	m.closeModals()
 	m.closePicker()
-	m.focusMode = false
-	m.focusKey = ""
 	m.attaching = id
 	m.attachSeq = 0
 	m.attachRes = nil
@@ -507,6 +505,7 @@ func (m *model) finishAttach() {
 	m.turnUsage = nil
 	m.cancelling = false
 	m.queue = nil
+	m.forceSendQueued = false
 	m.attachments = nil
 	m.bgTasks = nil
 	m.subRoles = nil

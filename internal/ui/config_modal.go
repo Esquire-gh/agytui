@@ -116,10 +116,7 @@ func (m *model) configItems() []configItem {
 }
 
 func (m *model) openConfigModal() {
-	m.focusMode = false
-	m.focusKey = ""
-	m.pick.open = false
-	m.optPick.open = false
+	m.closeModals()
 	m.cfgModal.open = true
 	items := m.configItems()
 	if m.cfgModal.sel >= len(items) {
@@ -239,7 +236,8 @@ func (m *model) handleCfgModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.cfgModal.open = false
 		return m, nil
 	case "ctrl+c":
-		return m, m.quitCmd()
+		m.cfgModal.open = false
+		return m, m.handleCtrlC()
 	case "up", "k", "ctrl+p":
 		m.cfgModalMove(-1)
 		return m, nil

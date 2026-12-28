@@ -110,3 +110,60 @@ func TestBackgroundStripInlineActivityAndTasksCommand(t *testing.T) {
 		t.Fatalf("unexpected /tasks summary:\n%s", summary)
 	}
 }
+
+func TestParseTranscriptBackgroundSystemStopEmptyListAndExpiredTimer(t *testing.T) {
+	origNow := bgNow
+	bgNow = func() time.Time { return time.Date(2026, 12, 26, 19, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { bgNow = origNow })
+
+	dir := t.TempDir()
+	parentID := "b28ec551-9b58-4e30-9050-3a650ad1e650"
+	subID := "33333333-3333-3333-3333-333333333333"
+	parentLog := filepath.Join(dir, "transcript.jsonl")
+
+	lines := []string{
+		// task-4 and subID start before a force-cancel / server-restart system notice.
+		`{"step_index":4,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-26T18:35:38Z","content":"Tool is running as a background task with task id: ` + parentID + `/task-4\nTask Description: git grep -i ai-evidence-clinic"}`,
+		`{"step_index":5,"type":"GENERIC","status":"DONE","created_at":"2026-12-26T18:36:00Z","content":"Created the following subagent:\n{\n  \"conversationId\": \"` + subID + `\"\n}"}`,
+		// System-wide stop notice must cancel all tasks running at that point.
+		`{"step_index":21,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-26T18:40:12Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T18:40:12Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to user force cancellation."}`,
+		// task-50 starts after the system notice, then manage_task(list) reports none running.
+		`{"step_index":50,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-26T18:50:00Z","content":"Tool is running as a background task with task id: ` + parentID + `/task-50\nTask Description: oc wait pod"}`,
+		`{"step_index":60,"type":"GENERIC","status":"DONE","created_at":"2026-12-26T18:52:00Z","content":"No background tasks are currently running."}`,
+		// task-70 is an early-cancelled 2m timer (started 5m ago, past 2m + 30s grace).
+		`{"step_index":70,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-26T18:55:00Z","content":"Tool is running as a background task with task id: ` + parentID + `/task-70\nTask Description: Timer: 2m, Prompt: Check if build finished."}`,
+		// task-71 is a still-active 7m timer (started 1m ago).
+		`{"step_index":71,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-26T18:59:00Z","content":"Tool is running as a background task with task id: ` + parentID + `/task-71\nTask Description: Timer: 7m, Prompt: Check phase 2."}`,
+		// task-72 was canceled via US spelling in SYSTEM_MESSAGE.
+		`{"step_index":72,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-26T18:59:10Z","content":"Tool is running as a background task with task id: ` + parentID + `/task-72\nTask Description: grep -rn DISK_MAX"}`,
+		`{"step_index":73,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-26T18:59:20Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T18:59:20Z sender=` + parentID + `/task-72 priority=MESSAGE_PRIORITY_LOW content=Task id \"` + parentID + `/task-72\" was canceled with result:"}`,
+	}
+	if err := os.WriteFile(parentLog, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tasks := parseTranscriptBackground(parentLog, parentID, nil)
+	byID := map[string]bgTask{}
+	for _, tk := range tasks {
+		byID[tk.id] = tk
+	}
+
+	if got := byID[parentID+"/task-4"]; got.status != "cancelled" {
+		t.Fatalf("task-4 should be cancelled by sender=system notice, got %+v", got)
+	}
+	if got := byID[subID]; got.status != "cancelled" {
+		t.Fatalf("subagent should be cancelled by sender=system notice, got %+v", got)
+	}
+	if got := byID[parentID+"/task-50"]; got.status != "done" {
+		t.Fatalf("task-50 should be cleared by empty manage_task(list), got %+v", got)
+	}
+	if got := byID[parentID+"/task-70"]; got.status != "cancelled" {
+		t.Fatalf("expired 2m timer task-70 should be auto-cancelled, got %+v", got)
+	}
+	if got := byID[parentID+"/task-71"]; got.status != "running" {
+		t.Fatalf("active 7m timer task-71 should remain running, got %+v", got)
+	}
+	if got := byID[parentID+"/task-72"]; got.status != "cancelled" {
+		t.Fatalf("task-72 canceled (US spelling) should be cancelled, got %+v", got)
+	}
+}

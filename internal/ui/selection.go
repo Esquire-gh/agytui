@@ -327,6 +327,45 @@ func (m *model) composerPrefixRows() int {
 	return rows
 }
 
+// bgStripRow returns the screen Y row of the live background tasks strip if visible.
+func (m *model) bgStripRow() (int, bool) {
+	if !m.hasActiveBackground() {
+		return 0, false
+	}
+	outerPad, cardW, _ := m.composerGeometry()
+	y := m.headerHeight() + m.bodyHeight() + 1 // blank breathing row above composer
+	if pal := m.paletteView(outerPad, cardW); len(pal) > 0 {
+		y += len(pal)
+	} else if men := m.mentionView(outerPad, cardW); len(men) > 0 {
+		y += len(men)
+	}
+	if ps := m.planStripView(outerPad, cardW); len(ps) > 0 {
+		y += len(ps)
+	}
+	return y, true
+}
+
+// queueStripRow returns the screen Y row of the queued-prompt strip if visible.
+func (m *model) queueStripRow() (int, bool) {
+	if len(m.queue) == 0 {
+		return 0, false
+	}
+	outerPad, cardW, _ := m.composerGeometry()
+	y := m.headerHeight() + m.bodyHeight() + 1 // blank breathing row above composer
+	if pal := m.paletteView(outerPad, cardW); len(pal) > 0 {
+		y += len(pal)
+	} else if men := m.mentionView(outerPad, cardW); len(men) > 0 {
+		y += len(men)
+	}
+	if ps := m.planStripView(outerPad, cardW); len(ps) > 0 {
+		y += len(ps)
+	}
+	if bs := m.bgStripView(outerPad, cardW); len(bs) > 0 {
+		y += len(bs)
+	}
+	return y, true
+}
+
 // composerBoxBounds returns the screen-space bounds of the rendered textarea.
 func (m *model) composerBoxBounds() (left, top, width, height int) {
 	outerPad, _, textW := m.composerGeometry()
@@ -436,11 +475,22 @@ func (m *model) handleMouseClick(msg tea.MouseClickMsg) tea.Cmd {
 	now := time.Now()
 
 	// Modals own left-clicks when open.
-	if len(m.perms) > 0 || m.cfgModal.open || m.optPick.open || m.pick.open {
+	if m.hasModalOpen() {
 		if msg.Button == tea.MouseLeft {
 			return m.handleClick(msg.Y)
 		}
 		return nil
+	}
+
+	// 0. Click on the background tasks strip opens /tasks modal; click on the
+	// queued-prompt strip force-sends the next queued prompt.
+	if msg.Button == tea.MouseLeft {
+		if bRow, ok := m.bgStripRow(); ok && msg.Y == bRow {
+			return m.openTasksModal()
+		}
+		if qRow, ok := m.queueStripRow(); ok && msg.Y == qRow {
+			return m.forceSendQueue()
+		}
 	}
 
 	// 1. Composer (input box) clicks

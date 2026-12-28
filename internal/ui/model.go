@@ -18,8 +18,9 @@ import (
 
 const (
 	defaultPlaceholder = "Ask anything…  (@ files · ! shell · / commands)"
-	busyPlaceholder    = "Type a follow-up to queue…  (esc to stop)"
+	busyPlaceholder    = "Type a follow-up to queue…  (esc / ^c to stop)"
 	maxComposerRows    = 8
+	ctrlCQuitWindow    = 2 * time.Second
 )
 
 // animOff turns off the spinner and shimmer for people who want a still screen.
@@ -92,12 +93,13 @@ type model struct {
 	mstart   int
 
 	// prompt history, attachments & follow-up queue
-	history     []string
-	histIdx     int
-	histDraft   string
-	queue       []queuedPrompt
-	attachments []imageAttachment
-	clipImgSeq  int
+	history         []string
+	histIdx         int
+	histDraft       string
+	queue           []queuedPrompt
+	forceSendQueued bool
+	attachments     []imageAttachment
+	clipImgSeq      int
 
 	// session & capabilities
 	sessionID string
@@ -114,11 +116,14 @@ type model struct {
 	// display preferences
 	showThinking bool
 
-	// sessions & option dialogs
-	pick     picker
-	optPick  optionPicker
-	cfgModal configModal
-	scache   sessionCache
+	// sessions, option & inspection dialogs
+	pick       picker
+	optPick    optionPicker
+	cfgModal   configModal
+	usageModal usageModal
+	tasksModal tasksModal
+	helpModal  helpModal
+	scache     sessionCache
 
 	// attaching captures the history the agent replays during session/load
 	attaching  string
@@ -135,6 +140,9 @@ type model struct {
 	busy       bool
 	cancelling bool
 	turnStart  time.Time
+	lastCtrlC  time.Time
+	nowFn      func() time.Time
+	onCancel   func(sessionID string)
 
 	// background subagents & shells (from Antigravity session logs + local shells)
 	bgTasks  []bgTask
@@ -210,7 +218,7 @@ func New(c *acp.Client, ev chan Event, sess acp.SessionResult, cwd string, opts 
 
 	km := textarea.DefaultKeyMap()
 	km.InsertNewline = key.NewBinding(
-		key.WithKeys("shift+enter", "alt+enter", "ctrl+j", "ctrl+enter"),
+		key.WithKeys("shift+enter", "alt+enter", "ctrl+j"),
 		key.WithHelp("shift+enter", "newline"),
 	)
 	ta.KeyMap = km
@@ -363,8 +371,7 @@ func (m *model) submitPrompt(text string, images []imageAttachment) tea.Cmd {
 		return tea.Batch(tick(), cmd)
 	}
 	if m.attaching != "" {
-		m.notice("still opening a session")
-		return nil
+		return m.showToast("still opening a session")
 	}
 	if len(images) == 0 {
 		if handled, cmd := m.slash(text); handled {
@@ -444,16 +451,14 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 		m.follow = true
 		return true, nil
 	case "/help":
-		m.notice(helpText)
+		m.openHelpModal()
 		return true, nil
 	case "/thinking":
 		m.showThinking = !m.showThinking
 		if m.showThinking {
-			m.notice("thinking traces → expanded")
-		} else {
-			m.notice("thinking traces → collapsed")
+			return true, m.showToast("✓ thinking traces → expanded")
 		}
-		return true, nil
+		return true, m.showToast("✓ thinking traces → collapsed")
 	case "/copy":
 		return true, m.copyLastResponse()
 	case "/image", "/attach":
@@ -462,20 +467,25 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 		return true, m.handleConfigCommand(arg)
 	case "/editor":
 		return true, m.openExternalEditor()
+	case "/usage", "/quota":
+		return true, m.openUsageModal(usageTabQuota)
 	case "/context":
-		m.notice(m.contextSummary())
-		return true, nil
+		return true, m.openUsageModal(usageTabContext)
 	case "/tasks", "/subagents", "/bg":
-		m.notice(m.tasksSummary())
-		return true, scanBackgroundCmd(m.sessionID, m.subRoles)
+		return true, m.openTasksModal()
+	case "/send", "/now":
+		if arg != "" {
+			m.recordHistory(arg)
+			m.queue = append([]queuedPrompt{{text: arg}}, m.queue...)
+		}
+		return true, m.forceSendQueue()
 	}
 
 	if m.busy {
 		// Session-mutating built-ins wait until idle so we never clobber an active turn.
 		switch cmd {
 		case "/model", "/mode", "/effort", "/sessions", "/resume", "/fork", "/new":
-			m.notice("wait for the current turn to finish (or press esc) before running " + cmd)
-			return true, nil
+			return true, m.showToast("wait for the current turn to finish (or press esc) before running " + cmd)
 		}
 		return false, nil
 	}
@@ -618,8 +628,7 @@ func (m *model) setConfig(id, value string) tea.Cmd {
 		}
 	}
 	if resolved == "" {
-		m.notice(fmt.Sprintf("unknown %s: %s\n%s", optionCmd(id), value, m.optionList(id)))
-		return nil
+		return m.showToast(fmt.Sprintf("unknown %s: %s (try /%s)", optionCmd(id), value, optionCmd(id)))
 	}
 
 	sid := m.sessionID
@@ -673,6 +682,91 @@ func optionCmd(id string) string {
 		return "effort"
 	}
 	return id
+}
+
+func (m *model) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *model) cancelTurn() {
+	if m.cancelling {
+		return
+	}
+	m.cancelling = true
+	if m.onCancel != nil {
+		m.onCancel(m.sessionID)
+	}
+	if m.c != nil {
+		m.c.Notify("session/cancel", map[string]any{"sessionId": m.sessionID})
+	}
+}
+
+// handleCtrlC interrupts an active turn (or warns when idle) on the first press,
+// and only exits agytui when pressed twice within ctrlCQuitWindow.
+func (m *model) handleCtrlC() tea.Cmd {
+	now := m.now()
+	if !m.lastCtrlC.IsZero() && now.Sub(m.lastCtrlC) <= ctrlCQuitWindow {
+		m.lastCtrlC = time.Time{}
+		return m.quitCmd()
+	}
+	m.lastCtrlC = now
+	if m.busy {
+		m.forceSendQueued = false
+		wasCancelling := m.cancelling
+		m.cancelTurn()
+		if wasCancelling {
+			return m.showToast("stopping… · press ctrl+c again to exit")
+		}
+		return m.showToast("interrupted agent · press ctrl+c again to exit")
+	}
+	return m.showToast("press ctrl+c again to exit")
+}
+
+// forceSendQueue immediately sends the front queued prompt, interrupting the
+// active turn first when the agent is busy. If the queue is empty while busy
+// and the composer has text or images, it enqueues and force-sends that prompt.
+func (m *model) forceSendQueue() tea.Cmd {
+	if m.attaching != "" {
+		return m.showToast("still opening a session")
+	}
+	if len(m.queue) == 0 {
+		if strings.TrimSpace(m.input.Value()) != "" || len(m.attachments) > 0 {
+			if cmd := m.submitInput(); cmd != nil {
+				return cmd
+			}
+		}
+		if len(m.queue) == 0 {
+			return m.showToast("no queued message to send")
+		}
+	}
+	if !m.busy {
+		next := m.queue[0]
+		m.queue = m.queue[1:]
+		m.forceSendQueued = false
+		return m.submitPrompt(next.text, next.images)
+	}
+	m.forceSendQueued = true
+	m.cancelTurn()
+	return m.showToast("interrupting to send queued prompt…")
+}
+
+func (m *model) closeModals() {
+	m.focusMode = false
+	m.focusKey = ""
+	m.pick.open = false
+	m.optPick.open = false
+	m.cfgModal.open = false
+	m.usageModal.open = false
+	m.tasksModal.open = false
+	m.helpModal.open = false
+}
+
+func (m *model) hasModalOpen() bool {
+	return len(m.perms) > 0 || m.cfgModal.open || m.optPick.open || m.pick.open ||
+		m.usageModal.open || m.tasksModal.open || m.helpModal.open
 }
 
 func (m *model) notice(s string) {
@@ -760,7 +854,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"resume", "new", "fork", "config", "tasks", "model", "mode", "effort", "image", "thinking", "copy", "editor", "context", "clear", "help", "exit", "quit"} {
+	for _, n := range []string{"resume", "new", "fork", "config", "usage", "context", "tasks", "send", "model", "mode", "effort", "image", "thinking", "copy", "editor", "clear", "help", "exit", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -775,7 +869,7 @@ func (m *model) allCommands() []string {
 
 func isBuiltInSlash(cmd string) bool {
 	switch strings.ToLower(strings.TrimSpace(cmd)) {
-	case "/sessions", "/resume", "/new", "/fork", "/config", "/settings", "/tasks", "/subagents", "/bg", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
+	case "/sessions", "/resume", "/new", "/fork", "/config", "/settings", "/usage", "/quota", "/tasks", "/subagents", "/bg", "/send", "/now", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
 		return true
 	}
 	return false
@@ -791,8 +885,12 @@ func (m *model) commandDesc(cmd string) string {
 		return "branch this session"
 	case "/config", "/settings":
 		return "configure all ACP options & preferences"
+	case "/usage", "/quota":
+		return "show account quota & session token usage"
 	case "/tasks", "/subagents", "/bg":
 		return "show running subagents & background shells"
+	case "/send", "/now":
+		return "interrupt and force-send next queued prompt"
 	case "/model":
 		return "switch model"
 	case "/mode":
@@ -857,9 +955,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if m.busy || m.attaching != "" || m.pick.loading || m.hasActiveShell() || m.hasActiveBackground() {
+		if m.busy || m.attaching != "" || m.pick.loading || m.hasActiveShell() || m.hasActiveBackground() ||
+			(m.usageModal.open && (m.usageModal.loading || m.usageModal.refreshing)) {
 			return m, tick()
 		}
+		return m, nil
+
+	case usageFetchMsg:
+		m.applyUsageFetchMsg(msg)
 		return m, nil
 
 	case bgPollTickMsg:
@@ -975,8 +1078,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, cmd)
 			}
 		}
-		// Auto-dispatch next queued follow-up prompt when turn completed normally.
-		if !cancelled && msg.err == nil && len(m.queue) > 0 {
+		// Auto-dispatch next queued follow-up prompt when turn completed normally,
+		// or immediately when the user force-sent a queued prompt.
+		forceSend := m.forceSendQueued
+		m.forceSendQueued = false
+		if len(m.queue) > 0 && ((forceSend && (cancelled || msg.err == nil)) || (!cancelled && msg.err == nil)) {
 			next := m.queue[0]
 			m.queue = m.queue[1:]
 			if cmd := m.submitPrompt(next.text, next.images); cmd != nil {
@@ -1000,11 +1106,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if name == "" {
 			name = msg.value
 		}
-		if m.cfgModal.open {
-			return m, m.showToast(fmt.Sprintf("✓ %s → %s", optionCmd(msg.id), name))
-		}
-		m.notice(fmt.Sprintf("%s → %s", optionCmd(msg.id), name))
-		return m, nil
+		return m, m.showToast(fmt.Sprintf("✓ %s → %s", optionCmd(msg.id), name))
 
 	case newSessionMsg:
 		m.attaching = ""
@@ -1030,6 +1132,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cost = ""
 		m.turnUsage = nil
 		m.queue = nil
+		m.forceSendQueued = false
 		m.attachments = nil
 		m.bgTasks = nil
 		m.subRoles = nil
@@ -1070,7 +1173,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
-		if len(m.perms) > 0 || m.cfgModal.open {
+		if len(m.perms) > 0 || m.cfgModal.open || m.usageModal.open || m.tasksModal.open || m.helpModal.open {
 			return m, nil
 		}
 		if m.optPick.open {
@@ -1117,6 +1220,30 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cfgModalMove(-1)
 			} else {
 				m.cfgModalMove(1)
+			}
+			return m, nil
+		}
+		if m.usageModal.open {
+			if msg.Button == tea.MouseWheelUp {
+				m.usageModalMoveScroll(-2)
+			} else {
+				m.usageModalMoveScroll(2)
+			}
+			return m, nil
+		}
+		if m.tasksModal.open {
+			if msg.Button == tea.MouseWheelUp {
+				m.tasksModalWheel(-1)
+			} else {
+				m.tasksModalWheel(1)
+			}
+			return m, nil
+		}
+		if m.helpModal.open {
+			if msg.Button == tea.MouseWheelUp {
+				m.helpModalScroll(-3)
+			} else {
+				m.helpModalScroll(3)
 			}
 			return m, nil
 		}
@@ -1178,6 +1305,13 @@ func (m *model) handleClick(y int) tea.Cmd {
 		}
 		return m.cfgModalActivate()
 	}
+	if m.tasksModal.open {
+		m.tasksModalClick(y)
+		return nil
+	}
+	if m.usageModal.open || m.helpModal.open {
+		return nil
+	}
 	if m.optPick.open {
 		if !m.optPickClick(y) {
 			return nil
@@ -1208,6 +1342,9 @@ func (m *model) handleClick(y int) tea.Cmd {
 
 func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
+	if k != "ctrl+c" {
+		m.lastCtrlC = time.Time{}
+	}
 
 	// permission modal captures everything
 	if len(m.perms) > 0 {
@@ -1217,6 +1354,21 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// /config modal captures everything while open
 	if m.cfgModal.open {
 		return m.handleCfgModalKey(msg)
+	}
+
+	// /usage and /context modal captures everything while open
+	if m.usageModal.open {
+		return m.handleUsageModalKey(msg)
+	}
+
+	// /tasks modal captures everything while open
+	if m.tasksModal.open {
+		return m.handleTasksModalKey(msg)
+	}
+
+	// /help modal captures everything while open
+	if m.helpModal.open {
+		return m.handleHelpModalKey(msg)
 	}
 
 	// the option picker (/model, /effort, /mode) captures everything while open
@@ -1249,7 +1401,9 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.toggleAll()
 			return m, nil
 		case "ctrl+c":
-			return m, m.quitCmd()
+			m.focusMode = false
+			m.focusKey = ""
+			return m, m.handleCtrlC()
 		}
 		m.focusMode = false
 		m.focusKey = ""
@@ -1265,7 +1419,9 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, m.copyWithToast(txt, "copied")
 			}
 		}
-		return m, m.quitCmd()
+		return m, m.handleCtrlC()
+	case "ctrl+enter":
+		return m, m.forceSendQueue()
 	case "super+c", "cmd+c":
 		if m.input.HasSelection() {
 			return m, m.copyWithToast(m.input.SelectedText(), "copied")
@@ -1318,10 +1474,8 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.busy {
-			if !m.cancelling {
-				m.cancelling = true
-				m.c.Notify("session/cancel", map[string]any{"sessionId": m.sessionID})
-			}
+			m.forceSendQueued = false
+			m.cancelTurn()
 			return m, nil
 		}
 		if m.input.Value() != "" {
@@ -1341,8 +1495,8 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		if len(m.queue) > 0 {
 			m.queue = nil
-			m.notice("cleared queued prompts")
-			return m, nil
+			m.forceSendQueued = false
+			return m, m.showToast("cleared queued prompts")
 		}
 		return m, nil
 	case "enter":
@@ -1412,6 +1566,9 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.input.Value() == "" && len(m.queue) > 0 {
 			last := m.queue[len(m.queue)-1]
 			m.queue = m.queue[:len(m.queue)-1]
+			if len(m.queue) == 0 {
+				m.forceSendQueued = false
+			}
 			m.input.SetValue(last.text)
 			m.input.MoveToEnd()
 			if len(last.images) > 0 {
@@ -1487,11 +1644,9 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+t":
 		m.showThinking = !m.showThinking
 		if m.showThinking {
-			m.notice("thinking traces → expanded")
-		} else {
-			m.notice("thinking traces → collapsed")
+			return m, m.showToast("✓ thinking traces → expanded")
 		}
-		return m, nil
+		return m, m.showToast("✓ thinking traces → collapsed")
 	case "ctrl+y":
 		if m.input.HasSelection() {
 			return m, m.copyWithToast(m.input.SelectedText(), "copied")
@@ -1619,6 +1774,7 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 	if e.Exit != nil {
 		m.busy = false
 		m.cancelling = false
+		m.forceSendQueued = false
 		m.attaching = ""
 		m.input.Placeholder = defaultPlaceholder
 		m.finalizeText()
@@ -2197,13 +2353,21 @@ func (m *model) composerView() string {
 	var rightMeta string
 	if lc := m.input.LineCount(); lc > 1 {
 		rightMeta = stPanelAccent.Render(fmt.Sprintf("%d lines", lc)) + stPanelFaint.Render(" · enter send")
+	} else if m.forceSendQueued {
+		rightMeta = stPanelYellow.Render("sending queued…")
 	} else if m.cancelling {
 		rightMeta = stPanelYellow.Render("stopping…")
+	} else if m.busy && len(m.queue) > 0 {
+		if bodyW >= 54 {
+			rightMeta = stPanelAccent.Render("^↵ send now") + stPanelFaint.Render(" · esc/^c stop")
+		} else {
+			rightMeta = stPanelAccent.Render("^↵ send")
+		}
 	} else if m.busy {
 		if bodyW >= 54 {
-			rightMeta = stPanelFaint.Render("enter queue · ") + stPanelAccent.Render("esc stop")
+			rightMeta = stPanelFaint.Render("enter queue · ") + stPanelAccent.Render("esc/^c stop")
 		} else {
-			rightMeta = stPanelAccent.Render("esc stop")
+			rightMeta = stPanelAccent.Render("esc/^c stop")
 		}
 	} else if m.size > 0 && w < 48 {
 		rightMeta = stPanelFaint.Render("ctx " + fmtTokens(m.used) + "/" + fmtTokens(m.size))
@@ -2288,6 +2452,16 @@ func (m *model) footerView() string {
 		hints = []string{"1-9 choose · y allow · a always · n deny", "y allow · n deny"}
 	case m.cfgModal.open:
 		hints = []string{"↑↓ move · ←→/space cycle · enter pick · esc close", "←→ cycle · enter · esc"}
+	case m.usageModal.open:
+		if m.usageModal.tab == usageTabQuota {
+			hints = []string{"tab context · r refresh · ↑↓ scroll · esc close", "tab · r refresh · esc"}
+		} else {
+			hints = []string{"tab usage · ↑↓ scroll · esc close", "tab · esc"}
+		}
+	case m.tasksModal.open:
+		hints = []string{"↑↓ select · r refresh · esc close", "r refresh · esc"}
+	case m.helpModal.open:
+		hints = []string{"↑↓ / pgup / pgdn scroll · esc close", "↑↓ scroll · esc"}
 	case m.optPick.open:
 		hints = []string{"↑↓ move · enter select · type to filter · esc close", "↑↓ · enter select · esc"}
 	case m.pick.open:
@@ -2300,8 +2474,12 @@ func (m *model) footerView() string {
 		hints = []string{"^c/^y copy · esc clear selection", "^c copy · esc"}
 	case m.attaching != "":
 		hints = []string{"opening session…", "opening…"}
+	case m.busy && len(m.queue) > 0:
+		hints = []string{"^↵ send queued · esc/^c stop · ^t thinking · ^o tools", "^↵ send queued · esc/^c stop", "^↵ send"}
 	case m.busy:
-		hints = []string{"esc stop · ^t thinking · ^o tools · enter queue", "esc stop · ^t thinking", "esc stop"}
+		hints = []string{"esc/^c stop · ^t thinking · ^o tools · enter queue", "esc/^c stop · ^t thinking", "esc/^c stop"}
+	case len(m.queue) > 0:
+		hints = []string{"^↵ send queued · ↑ edit queued · esc clear queue", "^↵ send queued · esc clear"}
 	default:
 		hints = []string{"/resume · /model · @file · !cmd · ^g editor · /help", "/resume · /model · /help", "/help"}
 	}
@@ -2337,7 +2515,7 @@ func (m *model) footerView() string {
 	}
 
 	hintStyled := stFaint.Render(hint)
-	if m.focusMode || m.pick.open || m.optPick.open || m.cfgModal.open || len(m.mentions) > 0 || m.input.HasSelection() || m.sel.hasRange() {
+	if m.focusMode || m.hasModalOpen() || len(m.mentions) > 0 || m.input.HasSelection() || m.sel.hasRange() {
 		hintStyled = stAccent.Render(hint)
 	}
 	if m.attaching != "" {
@@ -2436,6 +2614,12 @@ func (m *model) View() tea.View {
 		modal = m.optPickView()
 	case m.cfgModal.open:
 		modal = m.cfgModalView()
+	case m.usageModal.open:
+		modal = m.usageModalView()
+	case m.tasksModal.open:
+		modal = m.tasksModalView()
+	case m.helpModal.open:
+		modal = m.helpModalView()
 	case m.pick.open:
 		modal = m.pickerView()
 	}
@@ -2448,6 +2632,9 @@ func (m *model) View() tea.View {
 			} else if m.cfgModal.open {
 				// Header (2) + overlayTop + box border/pad (2) + dialog header/subtitle/rule (3)
 				m.cfgModal.listTop = m.bodyTop + m.overlayTop + 5
+			} else if m.tasksModal.open {
+				// Header (2) + overlayTop + box border/pad (2) + dialog header/subtitle/rule (3)
+				m.tasksModal.listTop = m.bodyTop + m.overlayTop + 5
 			} else if m.pick.open {
 				// Header (2) + overlayTop + box border/pad (2) + dialog header/scope/search/rule (4)
 				m.pick.listTop = m.bodyTop + m.overlayTop + 6
@@ -2461,8 +2648,8 @@ func (m *model) View() tea.View {
 	// "agytui · " prefix) so terminal workspaces like Herdr's atuin-threads mod
 	// can match the pane directly to its captured Atuin thread and name the tab.
 	winTitle := "agytui"
-	if m.title != "" {
-		winTitle = truncateTo(m.title, 60)
+	if t := sanitizeOSCValue(m.title, 192); t != "" {
+		winTitle = t
 	}
 	if m.busy || m.hasActiveBackground() {
 		winTitle = "● " + winTitle
@@ -2589,10 +2776,13 @@ func shortID(id string) string {
 }
 
 const helpText = `built-in commands
+  /usage           account quota progress bars & session token usage
+  /context         context window progress bar & session metadata
+  /tasks           live subagents & background shells
+  /config          configure all ACP options & display settings
   /resume [id]     list or open a past session
   /fork [id]       branch a session into a new one
-  /config          configure all ACP options & display settings
-  /tasks           show running subagents & background shells
+  /send [prompt]   interrupt and force-send next queued prompt (or ctrl+enter)
   /model [name]    switch model
   /mode [name]     default · accept-edits · auto · plan
   /effort [level]  low · medium · high · xhigh
@@ -2600,7 +2790,6 @@ const helpText = `built-in commands
   /thinking        toggle expanded thinking traces (or ctrl+t)
   /copy            copy last assistant response (or ctrl+y)
   /editor          compose prompt in $EDITOR (or ctrl+g)
-  /context         show context & turn token usage
   /new             start a fresh session
   /clear           clear the screen
   /help            this list
@@ -2609,13 +2798,14 @@ const helpText = `built-in commands
 inline shortcuts
   @file            fuzzy-pick a workspace file into your prompt
   !command         run a local shell command without spending quota
-  queueing         press enter while the agent works to queue a follow-up (↑ pops to edit)
+  queueing         press enter while the agent works to queue a follow-up (ctrl+enter force-sends, ↑ pops to edit)
 
 anything else starting with / is sent to the agent,
-so agy's own commands work: /plan /goal /compact /swarm /usage …
+so agy's own commands work: /plan /goal /compact /swarm …
 
 keys & mouse
-  enter send/queue · shift+enter / alt+enter / ctrl+j / \+enter newline · esc stop/clear
+  enter send/queue · ctrl+enter force-send queued · shift+enter / alt+enter / ctrl+j / \+enter newline
+  esc stop/clear · ctrl+c interrupt agent (press twice to exit)
   tab walk tool/thinking rows · enter expand · ctrl+o toggle all · ctrl+t thinking
   ctrl+y / cmd+c copy selection or last answer · cmd+x / ctrl+x cut · ctrl+v / cmd+v paste image or text · cmd+a select all
   drag & drop image files into the terminal to attach them · backspace on empty input removes last image

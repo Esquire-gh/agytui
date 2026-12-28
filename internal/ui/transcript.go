@@ -232,6 +232,9 @@ func (m *model) activePhase() (phase, detail string, purple bool) {
 		return "Opening session", shortID(m.attaching), false
 	}
 	if m.cancelling {
+		if m.forceSendQueued {
+			return "Switching to queued", "", false
+		}
 		return "Interrupting", "", false
 	}
 	// Walk backwards from the newest block in the current turn.

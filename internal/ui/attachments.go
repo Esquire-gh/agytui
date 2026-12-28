@@ -436,8 +436,7 @@ func (m *model) attachImageCommand(arg string) tea.Cmd {
 		if ok, cmd := m.attachFromClipboard(); ok {
 			return cmd
 		}
-		m.notice("usage: /image <path>  (or copy a screenshot and press ctrl+v / run /image)")
-		return nil
+		return m.showToast("usage: /image <path> (or copy a screenshot first)")
 	}
 	if strings.EqualFold(arg, "clear") {
 		n := len(m.attachments)

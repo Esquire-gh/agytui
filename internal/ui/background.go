@@ -19,14 +19,15 @@ import (
 // bgTask represents an active or recently finished subagent or background shell
 // associated with the current session.
 type bgTask struct {
-	id      string
-	kind    string // "subagent" or "shell"
-	label   string
-	status  string // "running", "done", "cancelled"
-	started time.Time
-	ended   time.Time
-	steps   int
-	logPath string
+	id       string
+	kind     string // "subagent" or "shell"
+	label    string
+	status   string // "running", "done", "cancelled"
+	started  time.Time
+	ended    time.Time
+	steps    int
+	logPath  string
+	timerDur time.Duration
 }
 
 type bgPollTickMsg struct{}
@@ -37,9 +38,12 @@ type bgScanMsg struct {
 	size      int64
 }
 
-// Hookable base directory for Antigravity session brain logs so unit tests can
-// point at a temporary directory.
-var antigravityBrainDir = defaultAntigravityBrainDir
+// Hookable base directory and clock for Antigravity session brain logs so unit
+// tests can run deterministically against temporary fixtures.
+var (
+	antigravityBrainDir = defaultAntigravityBrainDir
+	bgNow               = time.Now
+)
 
 func defaultAntigravityBrainDir() string {
 	home, err := os.UserHomeDir()
@@ -84,10 +88,11 @@ var (
 	reBgTaskID   = regexp.MustCompile(`Tool is running as a background task with task id:\s*([^\s\r\n]+)`)
 	reBgTaskDesc = regexp.MustCompile(`Task Description:\s*([^\r\n]+)`)
 	reBgTaskLog  = regexp.MustCompile(`Task logs are available at:\s*([^\s\r\n]+)`)
-	reTaskCancel = regexp.MustCompile(`Task "([^"]+)" cancelled\.`)
+	reTaskCancel = regexp.MustCompile(`Task "([^"]+)" cancell?ed\.`)
 	reSysSender  = regexp.MustCompile(`sender=([^\s\r\n]+)`)
 	reSubConvID  = regexp.MustCompile(`"conversationId"\s*:\s*"([^"]+)"`)
 	reSubLogURI  = regexp.MustCompile(`"logAbsoluteUri"\s*:\s*"([^"]+)"`)
+	reTimerDur   = regexp.MustCompile(`^Timer:\s*([0-9a-z.]+)\b`)
 )
 
 type transcriptStep struct {
@@ -123,7 +128,8 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 		if !bytes.Contains(raw, []byte("background task")) &&
 			!bytes.Contains(raw, []byte("Created the following subagent")) &&
 			!bytes.Contains(raw, []byte("SYSTEM_MESSAGE")) &&
-			!bytes.Contains(raw, []byte("cancelled.")) {
+			!bytes.Contains(raw, []byte("cancelled.")) &&
+			!bytes.Contains(raw, []byte("canceled.")) {
 			continue
 		}
 		var step transcriptStep
@@ -137,8 +143,15 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 		if m := reBgTaskID.FindStringSubmatch(c); len(m) == 2 {
 			id := strings.TrimSpace(m[1])
 			desc := ""
+			var timerDur time.Duration
 			if dm := reBgTaskDesc.FindStringSubmatch(c); len(dm) == 2 {
-				desc = cleanBgCommand(dm[1])
+				rawDesc := strings.TrimSpace(dm[1])
+				if tm := reTimerDur.FindStringSubmatch(rawDesc); len(tm) == 2 {
+					if d, err := time.ParseDuration(tm[1]); err == nil && d > 0 {
+						timerDur = d
+					}
+				}
+				desc = cleanBgCommand(rawDesc)
 			}
 			if desc == "" {
 				desc = shortTaskID(id)
@@ -154,12 +167,13 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 			if _, exists := byID[id]; !exists {
 				order = append(order, id)
 				byID[id] = &bgTask{
-					id:      id,
-					kind:    "shell",
-					label:   desc,
-					status:  status,
-					started: ts,
-					logPath: logPath,
+					id:       id,
+					kind:     "shell",
+					label:    desc,
+					status:   status,
+					started:  ts,
+					logPath:  logPath,
+					timerDur: timerDur,
 				}
 			}
 			continue
@@ -196,7 +210,7 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 			continue
 		}
 
-		// 3. Explicit cancellation notice
+		// 3. Explicit cancellation notice or empty manage_task(list) reconciliation
 		if cm := reTaskCancel.FindStringSubmatch(c); len(cm) == 2 {
 			if t := byID[strings.TrimSpace(cm[1])]; t != nil {
 				t.status = "cancelled"
@@ -206,9 +220,31 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 			}
 			continue
 		}
+		if strings.Contains(c, "No background tasks are currently running.") {
+			for _, t := range byID {
+				if t.kind == "shell" && t.status == "running" {
+					t.status = "done"
+					if !ts.IsZero() {
+						t.ended = ts
+					}
+				}
+			}
+			continue
+		}
 
-		// 4. SYSTEM_MESSAGE completion / progress from a subagent or background task
+		// 4. SYSTEM_MESSAGE completion / progress / bulk-stop from system, subagent, or task
 		if step.Type == "SYSTEM_MESSAGE" || strings.Contains(c, "<SYSTEM_MESSAGE>") {
+			if strings.Contains(c, "All your subagents and background tasks have been stopped") {
+				for _, t := range byID {
+					if t.status == "running" {
+						t.status = "cancelled"
+						if !ts.IsZero() {
+							t.ended = ts
+						}
+					}
+				}
+				continue
+			}
 			if sm := reSysSender.FindStringSubmatch(c); len(sm) == 2 {
 				sender := strings.TrimSpace(sm[1])
 				if t := byID[sender]; t != nil {
@@ -218,7 +254,8 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 						if strings.Contains(c, "Background command is still running") {
 							continue
 						}
-						if strings.Contains(strings.ToLower(c), "cancelled") {
+						low := strings.ToLower(c)
+						if strings.Contains(low, "cancelled") || strings.Contains(low, "canceled") {
 							t.status = "cancelled"
 						} else {
 							t.status = "done"
@@ -237,6 +274,7 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 		}
 	}
 
+	now := bgNow()
 	out := make([]bgTask, 0, len(order))
 	for _, id := range order {
 		t := *byID[id]
@@ -245,6 +283,14 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 			t.steps = steps
 			if finished {
 				t.status = "done"
+			}
+		}
+		// One-shot timers cancelled early via TimerCondition do not emit a
+		// completion SYSTEM_MESSAGE; expire them once past duration + grace.
+		if t.kind == "shell" && t.status == "running" && t.timerDur > 0 && !t.started.IsZero() {
+			if now.Sub(t.started) > t.timerDur+30*time.Second {
+				t.status = "cancelled"
+				t.ended = t.started.Add(t.timerDur)
 			}
 		}
 		out = append(out, t)
