@@ -316,9 +316,6 @@ func (m *model) queueStripView(outerPad, cardW int) []string {
 	w := m.width
 	margin := strings.Repeat(" ", outerPad)
 	rail := stPurple.Render("┃")
-	if m.forceSendQueued {
-		rail = stYellow.Render("┃")
-	}
 	bodyW := max(cardW-1, 10)
 
 	first := strings.ReplaceAll(strings.TrimSpace(m.queue[0].text), "\n", " ")
@@ -333,27 +330,17 @@ func (m *model) queueStripView(outerPad, cardW int) []string {
 	tag := fmt.Sprintf(" ↳ Queued (%d): ", len(m.queue))
 	tagStyle := stPanelPurple.Bold(true)
 	hint := ""
-	hintStyle := stPanelFaint
-	if m.forceSendQueued {
-		tag = fmt.Sprintf(" ↳ Sending next (%d): ", len(m.queue))
-		tagStyle = stPanelYellow.Bold(true)
-		if bodyW >= 44 {
-			hint = " interrupting… "
-			hintStyle = stPanelYellow
-		}
-	} else {
-		switch {
-		case bodyW >= 62:
-			hint = " ^↵ send now · ↑ edit "
-		case bodyW >= 46:
-			hint = " ^↵ send · ↑ edit "
-		}
+	switch {
+	case bodyW >= 62:
+		hint = " ^↵ send now · ↑ edit "
+	case bodyW >= 46:
+		hint = " ^↵ send · ↑ edit "
 	}
 	room := max(bodyW-ansi.StringWidth(tag)-ansi.StringWidth(hint)-2, 8)
 	left := tagStyle.Render(tag) + stPanelText.Render(truncateTo(first, room))
 	var row string
 	if hint != "" {
-		row = spread(left, hintStyle.Render(hint), bodyW)
+		row = spread(left, stPanelFaint.Render(hint), bodyW)
 	} else {
 		row = truncateTo(left, bodyW)
 	}

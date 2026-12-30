@@ -503,9 +503,13 @@ func (m *model) finishAttach() {
 	m.used, m.size = 0, 0
 	m.cost = ""
 	m.turnUsage = nil
+	m.busy = false
 	m.cancelling = false
+	m.lastBgCancelEsc = time.Time{}
+	m.lastStreamAt = time.Time{}
+	m.turnSeq++
+	m.inFlight = map[int]queuedPrompt{}
 	m.queue = nil
-	m.forceSendQueued = false
 	m.attachments = nil
 	if m.btw.parentID != "" && m.btw.parentID != res.SessionID {
 		m.closeBtwSession()

@@ -232,11 +232,10 @@ func (m *model) activePhase() (phase, detail string, purple bool) {
 		return "Opening session", shortID(m.attaching), false
 	}
 	if m.cancelling {
-		if m.forceSendQueued {
-			return "Switching to queued", "", false
-		}
 		return "Interrupting", "", false
 	}
+	activeBg := m.activeBackground()
+	streamQuiet := len(activeBg) > 0 && !m.lastStreamAt.IsZero() && m.now().Sub(m.lastStreamAt) >= 2*time.Second
 	// Walk backwards from the newest block in the current turn.
 	if m.busy {
 		for i := len(m.blocks) - 1; i >= 0; i-- {
@@ -247,23 +246,26 @@ func (m *model) activePhase() (phase, detail string, purple bool) {
 			switch b.kind {
 			case bkTool:
 				if b.status == "in_progress" || b.status == "pending" {
+					if streamQuiet && (strings.EqualFold(b.toolName, "schedule") || strings.EqualFold(b.toolName, "invoke_subagent")) {
+						continue
+					}
 					verb := toolActiveVerb(b.toolKind)
 					return verb, b.displayTitle(), false
 				}
 			case bkThought:
-				if b.streaming {
+				if b.streaming && !streamQuiet {
 					return "Thinking", thoughtTitle(b.text), true
 				}
 			case bkText:
-				if b.streaming && strings.TrimSpace(b.text) != "" {
+				if b.streaming && strings.TrimSpace(b.text) != "" && !streamQuiet {
 					return "Responding", "", false
 				}
 			}
 		}
 	}
-	if active := m.activeBackground(); len(active) > 0 {
-		subs, _ := bgCounts(active)
-		return "Waiting on " + formatBgSummary(active), active[0].label, subs > 0
+	if len(activeBg) > 0 {
+		subs, _ := bgCounts(activeBg)
+		return "Waiting on " + formatBgSummary(activeBg), activeBg[0].label, subs > 0
 	}
 	return "Thinking", "", true
 }

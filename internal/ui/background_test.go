@@ -264,3 +264,66 @@ func TestParseTranscriptBackgroundSystemMessagePreviewAndFileReadSafety(t *testi
 		t.Fatalf("expected task-9 done, got %+v", tasks[0])
 	}
 }
+
+func TestParseTranscriptBackgroundSubagentRevivalAndListState(t *testing.T) {
+	dir := t.TempDir()
+	parentID := "80957630-dec5-44bd-9e01-684588cc469f"
+	subRevivedID := "389e33f9-fb07-4aeb-8f05-57ce201a8e2e"
+	subDoneID := "8a61f0f8-adda-4547-8a51-a8ed542ab17a"
+
+	// Subagent 1 sent a progress update earlier, then got revived by parent and kept working.
+	sub1Dir := filepath.Join(dir, subRevivedID, ".system_generated", "logs")
+	if err := os.MkdirAll(sub1Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub1Log := filepath.Join(sub1Dir, "transcript.jsonl")
+	sub1Lines := []string{
+		`{"step_index":1,"type":"GENERIC","status":"DONE","content":"Message sent to \"` + parentID + `\"."}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting on parent."}`,
+		`{"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE> sender=` + parentID + ` content=Resume Round 2"}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Running browser-verifier again."}`,
+	}
+	if err := os.WriteFile(sub1Log, []byte(strings.Join(sub1Lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subagent 2 sent final update to parent + closing PLANNER_RESPONSE with no tool calls -> done.
+	sub2Dir := filepath.Join(dir, subDoneID, ".system_generated", "logs")
+	if err := os.MkdirAll(sub2Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub2Log := filepath.Join(sub2Dir, "transcript.jsonl")
+	sub2Lines := []string{
+		`{"step_index":1,"type":"GENERIC","status":"DONE","content":"Message sent to \"` + parentID + `\"."}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Sent READY_FOR_STACK_POST_R1 to parent."}`,
+	}
+	if err := os.WriteFile(sub2Log, []byte(strings.Join(sub2Lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parentLog := filepath.Join(dir, "transcript.jsonl")
+	lines := []string{
+		`{"step_index":1,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T13:08:22Z","content":"Created the following subagent:\n{\n  \"conversationId\": \"` + subRevivedID + `\",\n  \"logAbsoluteUri\": \"file://` + sub1Log + `\"\n}"}`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T13:08:51Z","content":"Created the following subagent:\n{\n  \"conversationId\": \"` + subDoneID + `\",\n  \"logAbsoluteUri\": \"file://` + sub2Log + `\"\n}"}`,
+		// Both report progress to parent -> marked done initially.
+		`{"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-30T13:20:00Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T13:20:00Z sender=` + subRevivedID + ` priority=MESSAGE_PRIORITY_HIGH content=Round 1 done"}`,
+		`{"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-30T13:21:49Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T13:21:49Z sender=` + subDoneID + ` priority=MESSAGE_PRIORITY_HIGH content=READY_FOR_STACK_POST_R1"}`,
+		// Parent revives subRevivedID via send_message!
+		`{"step_index":5,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T15:36:31Z","content":"Created At: 2026-12-30T10:36:31-05:00\nCompleted At: 2026-12-30T10:36:33-05:00\nMessage sent to \"` + subRevivedID + `\"."}`,
+	}
+	if err := os.WriteFile(parentLog, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tasks := parseTranscriptBackground(parentLog, parentID, []string{"PR 3 Chat Narration", "PR 6 Agent Hints"})
+	byID := map[string]bgTask{}
+	for _, tk := range tasks {
+		byID[tk.id] = tk
+	}
+	if got := byID[subRevivedID]; got.status != "running" || !got.ended.IsZero() || got.steps != 4 {
+		t.Fatalf("revived subagent should stay running with cleared ended and 4 steps, got %+v", got)
+	}
+	if got := byID[subDoneID]; got.status != "done" {
+		t.Fatalf("finished subagent should remain done, got %+v", got)
+	}
+}

@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	defaultPlaceholder = "Ask anything…  (@ files · ! shell · / commands)"
-	busyPlaceholder    = "Type a follow-up to queue…  (esc / ^c to stop)"
-	maxComposerRows    = 8
-	ctrlCQuitWindow    = 2 * time.Second
+	defaultPlaceholder    = "Ask anything…  (@ files · ! shell · / commands)"
+	busyPlaceholder       = "Type a follow-up…  (enter queue · ^↵ send now)"
+	maxComposerRows       = 8
+	ctrlCQuitWindow       = 2 * time.Second
+	bgCancelConfirmWindow = 3 * time.Second
 )
 
 // animOff turns off the spinner and shimmer for people who want a still screen.
@@ -35,9 +36,12 @@ type Event struct {
 }
 
 type turnDoneMsg struct {
-	started time.Time
-	res     acp.PromptResult
-	err     error
+	seq       int
+	sessionID string
+	started   time.Time
+	prompt    queuedPrompt
+	res       acp.PromptResult
+	err       error
 }
 
 type configDoneMsg struct {
@@ -93,13 +97,12 @@ type model struct {
 	mstart   int
 
 	// prompt history, attachments & follow-up queue
-	history         []string
-	histIdx         int
-	histDraft       string
-	queue           []queuedPrompt
-	forceSendQueued bool
-	attachments     []imageAttachment
-	clipImgSeq      int
+	history     []string
+	histIdx     int
+	histDraft   string
+	queue       []queuedPrompt
+	attachments []imageAttachment
+	clipImgSeq  int
 
 	// session & capabilities
 	sessionID string
@@ -138,12 +141,17 @@ type model struct {
 	cost       string
 	turnUsage  *acp.TurnUsage
 
-	busy       bool
-	cancelling bool
-	turnStart  time.Time
-	lastCtrlC  time.Time
-	nowFn      func() time.Time
-	onCancel   func(sessionID string)
+	busy            bool
+	cancelling      bool
+	turnSeq         int
+	inFlight        map[int]queuedPrompt
+	turnStart       time.Time
+	lastStreamAt    time.Time
+	lastCtrlC       time.Time
+	lastBgCancelEsc time.Time
+	nowFn           func() time.Time
+	onCancel        func(sessionID string)
+	onPrompt        func(sessionID string, prompt []map[string]any)
 
 	// background subagents & shells (from Antigravity session logs + local shells)
 	bgTasks  []bgTask
@@ -244,6 +252,7 @@ func New(c *acp.Client, ev chan Event, sess acp.SessionResult, cwd string, opts 
 		btw:       newBtwModal(),
 		follow:    true,
 		groups:    map[string]bool{},
+		inFlight:  map[int]queuedPrompt{},
 		histIdx:   -1,
 		bodyTop:   2,
 		sessionID: sess.SessionID,
@@ -388,11 +397,20 @@ func (m *model) submitPrompt(text string, images []imageAttachment) tea.Cmd {
 	}
 	if m.busy {
 		// Queue follow-up prompts (with any attached images) while the agent works;
-		// they fire in FIFO order once the current turn finishes.
+		// they fire in FIFO order once the current turn finishes, or immediately via
+		// Ctrl+Enter / `/send` without cancelling running subagents.
 		m.queue = append(m.queue, queuedPrompt{text: text, images: images})
 		return nil
 	}
+	return m.dispatchPrompt(text, images)
+}
 
+// dispatchPrompt sends a user prompt immediately over ACP (`session/prompt`).
+// When called while a turn is already active (via Ctrl+Enter / `/send`), it
+// streams the prompt directly into the live session without sending
+// `session/cancel`, so `agy acp` hands off the active stream while keeping all
+// running subagents, timers, and background shells alive.
+func (m *model) dispatchPrompt(text string, images []imageAttachment) tea.Cmd {
 	var imgLabels []string
 	promptBlocks := make([]map[string]any, 0, len(images)+1)
 	for _, img := range images {
@@ -407,31 +425,55 @@ func (m *model) submitPrompt(text string, images []imageAttachment) tea.Cmd {
 		promptBlocks = append(promptBlocks, map[string]any{"type": "text", "text": promptText})
 	}
 
+	if m.busy {
+		// Close out any open streaming text/thought blocks before appending the
+		// new user card, while leaving in-progress tool blocks running so their
+		// completion updates still land on the right rows.
+		m.finalizeStreamingProse()
+	}
+
 	m.blocks = append(m.blocks, &block{kind: bkUser, text: text, images: imgLabels})
 	m.busy = true
 	m.cancelling = false
+	m.lastBgCancelEsc = time.Time{}
 	m.turnUsage = nil
-	m.turnStart = time.Now()
+	m.turnStart = m.now()
+	m.lastStreamAt = time.Time{}
 	m.input.Placeholder = busyPlaceholder
 	m.follow = true
 	m.focusMode = false
 	m.focusKey = ""
 
+	m.turnSeq++
+	seq := m.turnSeq
+	if m.inFlight == nil {
+		m.inFlight = map[int]queuedPrompt{}
+	}
+	qp := queuedPrompt{text: text, images: images}
+	m.inFlight[seq] = qp
+
 	sid := m.sessionID
 	c := m.c
 	start := m.turnStart
+	onPrompt := m.onPrompt
+	if onPrompt != nil {
+		onPrompt(sid, promptBlocks)
+	}
 	return tea.Batch(tick(), m.reportStatus("working", "", ""), func() tea.Msg {
 		// Do not impose an arbitrary timeout on session/prompt: multi-subagent
 		// coding sessions can legitimately run longer than 30 minutes and are
 		// cancelled explicitly via session/cancel or client shutdown.
-		debugf("prompt start sid=%s images=%d", sid, len(images))
+		debugf("prompt start seq=%d sid=%s images=%d", seq, sid, len(images))
 		var res acp.PromptResult
+		if c == nil {
+			return turnDoneMsg{seq: seq, sessionID: sid, started: start, prompt: qp, err: fmt.Errorf("no active ACP client")}
+		}
 		err := c.Call(context.Background(), "session/prompt", map[string]any{
 			"sessionId": sid,
 			"prompt":    promptBlocks,
 		}, &res)
-		debugf("prompt done stop=%s err=%v", res.StopReason, err)
-		return turnDoneMsg{started: start, res: res, err: err}
+		debugf("prompt done seq=%d stop=%s err=%v", seq, res.StopReason, err)
+		return turnDoneMsg{seq: seq, sessionID: sid, started: start, prompt: qp, res: res, err: err}
 	})
 }
 
@@ -711,8 +753,31 @@ func (m *model) cancelTurn() {
 	}
 }
 
-// handleCtrlC interrupts an active turn (or warns when idle) on the first press,
-// and only exits agytui when pressed twice within ctrlCQuitWindow.
+// handleEscStop stops an active turn on Esc. Because `session/cancel` in
+// `agy acp` force-stops the entire cascade tree (including all running
+// subagents and background shells), require a confirming second Esc within
+// bgCancelConfirmWindow whenever background tasks are active.
+func (m *model) handleEscStop() tea.Cmd {
+	if m.cancelling {
+		return nil
+	}
+	if active := m.activeBackground(); len(active) > 0 {
+		now := m.now()
+		if m.lastBgCancelEsc.IsZero() || now.Sub(m.lastBgCancelEsc) > bgCancelConfirmWindow {
+			m.lastBgCancelEsc = now
+			return m.showToast(fmt.Sprintf("⚠ %s running · press esc again to stop all (^↵ sends to main)", formatBgSummary(active)))
+		}
+		m.lastBgCancelEsc = time.Time{}
+		m.cancelTurn()
+		return m.showToast("stopping main session and all background tasks…")
+	}
+	m.cancelTurn()
+	return nil
+}
+
+// handleCtrlC interrupts an active turn (or warns when idle / when background
+// subagents are running) on the first press, and only exits agytui when pressed
+// twice within ctrlCQuitWindow.
 func (m *model) handleCtrlC() tea.Cmd {
 	now := m.now()
 	if !m.lastCtrlC.IsZero() && now.Sub(m.lastCtrlC) <= ctrlCQuitWindow {
@@ -721,7 +786,9 @@ func (m *model) handleCtrlC() tea.Cmd {
 	}
 	m.lastCtrlC = now
 	if m.busy {
-		m.forceSendQueued = false
+		if active := m.activeBackground(); len(active) > 0 && !m.cancelling {
+			return m.showToast(fmt.Sprintf("⚠ %s running · press ctrl+c again to exit (esc×2 to stop all)", formatBgSummary(active)))
+		}
 		wasCancelling := m.cancelling
 		m.cancelTurn()
 		if wasCancelling {
@@ -732,9 +799,11 @@ func (m *model) handleCtrlC() tea.Cmd {
 	return m.showToast("press ctrl+c again to exit")
 }
 
-// forceSendQueue immediately sends the front queued prompt, interrupting the
-// active turn first when the agent is busy. If the queue is empty while busy
-// and the composer has text or images, it enqueues and force-sends that prompt.
+// forceSendQueue immediately sends the front queued prompt directly to the
+// active session via `session/prompt` WITHOUT sending `session/cancel`, so
+// running subagents, timers, and background shells keep running undisturbed.
+// If the queue is empty and the composer has text or images, it sends that
+// prompt directly.
 func (m *model) forceSendQueue() tea.Cmd {
 	if m.attaching != "" {
 		return m.showToast("still opening a session")
@@ -749,15 +818,18 @@ func (m *model) forceSendQueue() tea.Cmd {
 			return m.showToast("no queued message to send")
 		}
 	}
-	if !m.busy {
-		next := m.queue[0]
-		m.queue = m.queue[1:]
-		m.forceSendQueued = false
-		return m.submitPrompt(next.text, next.images)
+	next := m.queue[0]
+	m.queue = m.queue[1:]
+	wasBusy := m.busy
+	cmd := m.dispatchPrompt(next.text, next.images)
+	if wasBusy {
+		toast := "sent message to active session"
+		if m.hasActiveBackground() {
+			toast = "sent to main session · background tasks kept running"
+		}
+		return tea.Batch(cmd, m.showToast(toast))
 	}
-	m.forceSendQueued = true
-	m.cancelTurn()
-	return m.showToast("interrupting to send queued prompt…")
+	return cmd
 }
 
 func (m *model) closeModals() {
@@ -900,7 +972,7 @@ func (m *model) commandDesc(cmd string) string {
 	case "/tasks", "/subagents", "/bg":
 		return "show running subagents & background shells"
 	case "/send", "/now":
-		return "interrupt and force-send next queued prompt"
+		return "send next queued prompt now (keeps subagents running)"
 	case "/model":
 		return "switch model"
 	case "/mode":
@@ -1015,12 +1087,49 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case turnDoneMsg:
+		if msg.sessionID != "" && m.sessionID != "" && msg.sessionID != m.sessionID {
+			return m, nil
+		}
+		cancelled := msg.res.StopReason == "cancelled" || (msg.err != nil && strings.Contains(strings.ToLower(msg.err.Error()), "cancel"))
+		if msg.seq > 0 {
+			delete(m.inFlight, msg.seq)
+			if msg.seq != m.turnSeq {
+				// Earlier prompt resolved cleanly (typically `end_turn`) when a
+				// newer mid-turn prompt took ownership of the live stream.
+				return m, nil
+			}
+			if msg.err != nil && !cancelled && len(m.inFlight) > 0 {
+				// A strict ACP server rejected concurrent mid-turn prompting
+				// while the previous turn is still running: preserve the prompt
+				// at the front of the queue without cancelling running work.
+				prevSeq := 0
+				for s := range m.inFlight {
+					if s > prevSeq {
+						prevSeq = s
+					}
+				}
+				m.turnSeq = prevSeq
+				if len(m.blocks) > 0 {
+					last := m.blocks[len(m.blocks)-1]
+					if last.kind == bkUser && last.text == msg.prompt.text {
+						m.blocks = m.blocks[:len(m.blocks)-1]
+					}
+				}
+				m.queue = append([]queuedPrompt{msg.prompt}, m.queue...)
+				return m, m.showToast("agent rejected mid-turn send · kept in queue (esc to stop first)")
+			}
+			m.inFlight = map[int]queuedPrompt{}
+		} else {
+			m.inFlight = map[int]queuedPrompt{}
+		}
+
 		m.busy = false
 		m.cancelling = false
+		m.lastBgCancelEsc = time.Time{}
+		m.lastStreamAt = time.Time{}
 		m.input.Placeholder = defaultPlaceholder
 		m.finalizeText()
 
-		cancelled := msg.res.StopReason == "cancelled" || (msg.err != nil && strings.Contains(strings.ToLower(msg.err.Error()), "cancel"))
 		usage := msg.res.Usage
 		if usage == nil || usage.Empty() {
 			usage = m.turnUsage
@@ -1095,11 +1204,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, cmd)
 			}
 		}
-		// Auto-dispatch next queued follow-up prompt when turn completed normally,
-		// or immediately when the user force-sent a queued prompt.
-		forceSend := m.forceSendQueued
-		m.forceSendQueued = false
-		if len(m.queue) > 0 && ((forceSend && (cancelled || msg.err == nil)) || (!cancelled && msg.err == nil)) {
+		// Auto-dispatch next queued follow-up prompt when turn completed normally.
+		if len(m.queue) > 0 && !cancelled && msg.err == nil {
 			next := m.queue[0]
 			m.queue = m.queue[1:]
 			if cmd := m.submitPrompt(next.text, next.images); cmd != nil {
@@ -1149,11 +1255,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cost = ""
 		m.turnUsage = nil
 		m.queue = nil
-		m.forceSendQueued = false
 		m.attachments = nil
 		m.bgTasks = nil
 		m.subRoles = nil
+		m.busy = false
 		m.cancelling = false
+		m.lastBgCancelEsc = time.Time{}
+		m.lastStreamAt = time.Time{}
+		m.turnSeq++
+		m.inFlight = map[int]queuedPrompt{}
 		m.closeBtwSession()
 		m.notice("started a new session " + shortID(m.sessionID))
 		return m, tea.Batch(m.prefetchSessions("cwd"), m.reportStatus("idle", "", ""), m.reportResumeCmd())
@@ -1382,6 +1492,9 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if k != "ctrl+c" {
 		m.lastCtrlC = time.Time{}
 	}
+	if k != "esc" {
+		m.lastBgCancelEsc = time.Time{}
+	}
 
 	// permission modal captures everything
 	if len(m.perms) > 0 {
@@ -1516,9 +1629,7 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.busy {
-			m.forceSendQueued = false
-			m.cancelTurn()
-			return m, nil
+			return m, m.handleEscStop()
 		}
 		if m.input.Value() != "" {
 			m.input.Reset()
@@ -1537,7 +1648,6 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		if len(m.queue) > 0 {
 			m.queue = nil
-			m.forceSendQueued = false
 			return m, m.showToast("cleared queued prompts")
 		}
 		return m, nil
@@ -1608,9 +1718,6 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.input.Value() == "" && len(m.queue) > 0 {
 			last := m.queue[len(m.queue)-1]
 			m.queue = m.queue[:len(m.queue)-1]
-			if len(m.queue) == 0 {
-				m.forceSendQueued = false
-			}
 			m.input.SetValue(last.text)
 			m.input.MoveToEnd()
 			if len(last.images) > 0 {
@@ -1770,6 +1877,22 @@ func (m *model) finalizeText() {
 	}
 }
 
+func (m *model) finalizeStreamingProse() {
+	now := m.now()
+	for i := len(m.blocks) - 1; i >= 0; i-- {
+		b := m.blocks[i]
+		if b.kind == bkUser || b.kind == bkTurn {
+			break
+		}
+		if b.streaming && (b.kind == bkText || b.kind == bkThought) {
+			b.streaming = false
+			if b.kind == bkThought && b.ended.IsZero() {
+				b.ended = now
+			}
+		}
+	}
+}
+
 func (m *model) finalizeStreamingThoughts() {
 	now := time.Now()
 	for i := len(m.blocks) - 1; i >= 0; i-- {
@@ -1816,7 +1939,10 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 	if e.Exit != nil {
 		m.busy = false
 		m.cancelling = false
-		m.forceSendQueued = false
+		m.lastBgCancelEsc = time.Time{}
+		m.lastStreamAt = time.Time{}
+		m.turnSeq++
+		m.inFlight = map[int]queuedPrompt{}
 		m.attaching = ""
 		m.input.Placeholder = defaultPlaceholder
 		m.finalizeText()
@@ -1865,7 +1991,12 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 		}
 	}
 	if u.SessionUpdate == "tool_call" || u.SessionUpdate == "tool_call_update" {
-		if strings.EqualFold(u.Name, "invoke_subagent") || strings.EqualFold(u.Name, "run_command") || strings.EqualFold(u.Name, "manage_task") || strings.EqualFold(u.Name, "manage_subagents") {
+		if strings.EqualFold(u.Name, "invoke_subagent") ||
+			strings.EqualFold(u.Name, "run_command") ||
+			strings.EqualFold(u.Name, "manage_task") ||
+			strings.EqualFold(u.Name, "manage_subagents") ||
+			strings.EqualFold(u.Name, "send_message") ||
+			strings.EqualFold(u.Name, "schedule") {
 			if cmd := scanBackgroundCmd(m.sessionID, m.subRoles); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
@@ -1887,6 +2018,7 @@ func (m *model) applyUpdate(u acp.Update) {
 			m.finalizeStreamingThoughts()
 			b := m.textBlock(bkText)
 			b.text += t
+			m.lastStreamAt = m.now()
 		}
 	case "agent_thought_chunk":
 		if t := u.Text(); t != "" {
@@ -1895,6 +2027,7 @@ func (m *model) applyUpdate(u acp.Update) {
 				b.started = time.Now()
 			}
 			b.text += t
+			m.lastStreamAt = m.now()
 		}
 	case "tool_call":
 		m.finalizeStreamingThoughts()
@@ -2413,21 +2546,19 @@ func (m *model) composerView() string {
 	var rightMeta string
 	if lc := m.input.LineCount(); lc > 1 {
 		rightMeta = stPanelAccent.Render(fmt.Sprintf("%d lines", lc)) + stPanelFaint.Render(" · enter send")
-	} else if m.forceSendQueued {
-		rightMeta = stPanelYellow.Render("sending queued…")
 	} else if m.cancelling {
 		rightMeta = stPanelYellow.Render("stopping…")
 	} else if m.busy && len(m.queue) > 0 {
 		if bodyW >= 54 {
-			rightMeta = stPanelAccent.Render("^↵ send now") + stPanelFaint.Render(" · esc/^c stop")
+			rightMeta = stPanelAccent.Render("^↵ send now") + stPanelFaint.Render(" · esc stop")
 		} else {
 			rightMeta = stPanelAccent.Render("^↵ send")
 		}
 	} else if m.busy {
 		if bodyW >= 54 {
-			rightMeta = stPanelFaint.Render("enter queue · ") + stPanelAccent.Render("esc/^c stop")
+			rightMeta = stPanelFaint.Render("enter queue · ") + stPanelAccent.Render("^↵ send now")
 		} else {
-			rightMeta = stPanelAccent.Render("esc/^c stop")
+			rightMeta = stPanelAccent.Render("^↵ send now")
 		}
 	} else if m.size > 0 && w < 48 {
 		rightMeta = stPanelFaint.Render("ctx " + fmtTokens(m.used) + "/" + fmtTokens(m.size))
@@ -2853,7 +2984,7 @@ const helpText = `built-in commands
   /config          configure all ACP options & display settings
   /resume [id]     list or open a past session
   /fork [id]       branch a session into a new one
-  /send [prompt]   interrupt and force-send next queued prompt (or ctrl+enter)
+  /send [prompt]   send next queued prompt now without stopping subagents (or ctrl+enter)
   /model [name]    switch model
   /mode [name]     default · accept-edits · auto · plan
   /effort [level]  low · medium · high · xhigh
@@ -2869,14 +3000,14 @@ const helpText = `built-in commands
 inline shortcuts
   @file            fuzzy-pick a workspace file into your prompt
   !command         run a local shell command without spending quota
-  queueing         press enter while the agent works to queue a follow-up (ctrl+enter force-sends, ↑ pops to edit)
+  queueing         press enter while the agent works to queue a follow-up (ctrl+enter sends now, ↑ pops to edit)
 
 anything else starting with / is sent to the agent,
 so agy's own commands work: /plan /goal /compact /swarm …
 
 keys & mouse
-  enter send/queue · ctrl+enter force-send queued · shift+enter / alt+enter / ctrl+j / \+enter newline
-  esc stop/clear · ctrl+c interrupt agent (press twice to exit)
+  enter send/queue · ctrl+enter send now (keeps subagents running) · shift+enter / alt+enter / ctrl+j / \+enter newline
+  esc stop/clear (2× when subagents running) · ctrl+c interrupt agent (press twice to exit)
   tab walk tool/thinking rows · enter expand · ctrl+o toggle all · ctrl+t thinking
   ctrl+y / cmd+c copy selection or last answer · cmd+x / ctrl+x cut · ctrl+v / cmd+v paste image or text · cmd+a select all
   drag & drop image files into the terminal to attach them · backspace on empty input removes last image

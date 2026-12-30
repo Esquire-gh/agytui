@@ -377,16 +377,35 @@ func TestCtrlCInModalsClosesFirstThenExitsOnSecondPress(t *testing.T) {
 	}
 }
 
-func TestForceSendQueuedPromptInterruptsAndDispatchesOnCancel(t *testing.T) {
+func TestForceSendQueuedPromptStreamsDirectlyWithoutCancel(t *testing.T) {
 	m := newFakeModel()
 	m.width, m.height = 100, 30
-	m.busy = true
-	m.turnStart = time.Now()
 	cancelCount := 0
 	m.onCancel = func(string) { cancelCount++ }
+	var sentPrompts []string
+	m.onPrompt = func(_ string, blocks []map[string]any) {
+		for _, b := range blocks {
+			if txt, ok := b["text"].(string); ok {
+				sentPrompts = append(sentPrompts, txt)
+			}
+		}
+	}
+
+	// Start initial turn (seq=1) with an active subagent and an in-progress tool.
+	m.submit("launch workers")
+	if !m.busy || m.turnSeq != 1 {
+		t.Fatalf("expected busy turnSeq=1, got busy=%v seq=%d", m.busy, m.turnSeq)
+	}
+	m.blocks = append(m.blocks,
+		&block{kind: bkTool, id: "tool-1", title: "run_command", status: "in_progress"},
+		&block{kind: bkText, text: "Continuing to wait.", streaming: true},
+	)
+	m.bgTasks = []bgTask{
+		{id: "sub-1", kind: "subagent", label: "PR 1", status: "running", started: time.Now().Add(-2 * time.Minute)},
+	}
 
 	// Queue two follow-up prompts while busy.
-	m.input.SetValue("first urgent fix")
+	m.input.SetValue("status?")
 	m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m.input.SetValue("second follow-up")
 	m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -396,101 +415,229 @@ func TestForceSendQueuedPromptInterruptsAndDispatchesOnCancel(t *testing.T) {
 
 	comp := ansi.Strip(m.composerView())
 	if !strings.Contains(comp, "^↵ send now") {
-		t.Fatalf("expected force-send hint in queue strip:\n%s", comp)
+		t.Fatalf("expected send-now hint in queue strip:\n%s", comp)
 	}
 
-	// Press ctrl+enter to force-send the front queued prompt.
+	// Press ctrl+enter to send the front queued prompt directly WITHOUT session/cancel.
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
-	if !m.forceSendQueued || !m.cancelling {
-		t.Fatalf("expected forceSendQueued=true and cancelling=true, got force=%v cancelling=%v", m.forceSendQueued, m.cancelling)
+	if cancelCount != 0 {
+		t.Fatalf("force-send must NOT call session/cancel (would kill subagents), got %d calls", cancelCount)
 	}
-	if cancelCount != 1 {
-		t.Fatalf("expected 1 session/cancel call, got %d", cancelCount)
+	if m.cancelling {
+		t.Fatal("force-send must NOT enter cancelling state")
 	}
-	comp = ansi.Strip(m.composerView())
-	if !strings.Contains(comp, "Sending next (2)") || !strings.Contains(comp, "interrupting") {
-		t.Fatalf("expected queue strip to show force-send state:\n%s", comp)
-	}
-
-	// When the interrupted turn completes with stopReason=cancelled, the front
-	// queued prompt must dispatch immediately while the second remains queued.
-	m.Update(turnDoneMsg{
-		started: m.turnStart,
-		res:     acp.PromptResult{StopReason: "cancelled"},
-	})
-	if !m.busy {
-		t.Fatal("expected model to immediately enter busy state for force-sent prompt")
-	}
-	if m.forceSendQueued {
-		t.Fatal("expected forceSendQueued to reset after dispatching")
+	if !m.busy || m.turnSeq != 2 {
+		t.Fatalf("expected direct dispatch as turnSeq=2, got busy=%v seq=%d", m.busy, m.turnSeq)
 	}
 	if len(m.queue) != 1 || m.queue[0].text != "second follow-up" {
 		t.Fatalf("expected second prompt to remain queued, got %+v", m.queue)
 	}
-	lastUser := ""
-	for i := len(m.blocks) - 1; i >= 0; i-- {
-		if m.blocks[i].kind == bkUser {
-			lastUser = m.blocks[i].text
-			break
+	if len(sentPrompts) != 2 || sentPrompts[1] != "status?" {
+		t.Fatalf("expected status? dispatched immediately, got %+v", sentPrompts)
+	}
+	if !strings.Contains(m.toast, "background tasks kept running") {
+		t.Fatalf("expected subagent-safe toast, got %q", m.toast)
+	}
+	// Earlier in-progress tool must remain in_progress, while streaming prose finalized.
+	for _, b := range m.blocks {
+		if b.id == "tool-1" && b.status != "in_progress" {
+			t.Fatalf("mid-turn send must not prematurely mark active tool completed, got %q", b.status)
+		}
+		if b.kind == bkText && b.streaming {
+			t.Fatal("expected prior streaming prose block to finalize before new user card")
 		}
 	}
-	if lastUser != "first urgent fix" {
-		t.Fatalf("expected force-sent user block %q, got %q", "first urgent fix", lastUser)
+
+	// When agy acp resolves the superseded turn (seq=1) with stopReason=end_turn
+	// upon handoff to seq=2, agytui must stay busy, emit no stray turn receipt,
+	// and NOT prematurely dispatch "second follow-up".
+	blocksBefore := len(m.blocks)
+	m.Update(turnDoneMsg{
+		seq:       1,
+		sessionID: m.sessionID,
+		started:   m.turnStart,
+		res:       acp.PromptResult{StopReason: "end_turn"},
+	})
+	if !m.busy || m.turnSeq != 2 {
+		t.Fatalf("superseded turnDoneMsg(seq=1) must keep model busy on seq=2, got busy=%v seq=%d", m.busy, m.turnSeq)
+	}
+	if len(m.blocks) != blocksBefore {
+		t.Fatalf("superseded turnDoneMsg must not append stray receipt, blocks %d -> %d", blocksBefore, len(m.blocks))
+	}
+	if len(m.queue) != 1 || m.queue[0].text != "second follow-up" {
+		t.Fatalf("superseded turnDoneMsg must not pop queue, got %+v", m.queue)
+	}
+
+	// When seq=2 completes cleanly, the remaining queued prompt auto-dispatches (seq=3).
+	m.Update(turnDoneMsg{
+		seq:       2,
+		sessionID: m.sessionID,
+		started:   m.turnStart,
+		res:       acp.PromptResult{StopReason: "end_turn"},
+	})
+	if !m.busy || m.turnSeq != 3 || len(m.queue) != 0 {
+		t.Fatalf("expected second follow-up to auto-dispatch on seq=2 completion, busy=%v seq=%d queue=%+v", m.busy, m.turnSeq, m.queue)
+	}
+	if len(sentPrompts) != 3 || sentPrompts[2] != "second follow-up" {
+		t.Fatalf("expected third prompt %q, got %+v", "second follow-up", sentPrompts)
 	}
 }
 
-func TestForceSendFromComposerWhileBusyAndViaSlashAndClick(t *testing.T) {
-	// 1. ctrl+enter with empty queue and typed composer while busy enqueues & force-sends.
+func TestForceSendFromComposerViaSlashClickAndStrictServerFallback(t *testing.T) {
+	cancelCount := 0
+	var sentPrompts []string
 	m := newFakeModel()
 	m.width, m.height = 100, 30
-	m.busy = true
-	m.turnStart = time.Now()
+	m.onCancel = func(string) { cancelCount++ }
+	m.onPrompt = func(_ string, blocks []map[string]any) {
+		for _, b := range blocks {
+			if txt, ok := b["text"].(string); ok {
+				sentPrompts = append(sentPrompts, txt)
+			}
+		}
+	}
+
+	// 1. Start turn 1, then ctrl+enter with empty queue and typed composer sends immediately without cancel.
+	m.submit("initial task")
 	m.input.SetValue("steer right now")
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
-	if len(m.queue) != 1 || m.queue[0].text != "steer right now" || !m.forceSendQueued || !m.cancelling {
-		t.Fatalf("expected composer text to be force-sent, queue=%+v force=%v cancelling=%v", m.queue, m.forceSendQueued, m.cancelling)
+	if cancelCount != 0 || m.cancelling || !m.busy || m.turnSeq != 2 || len(m.queue) != 0 {
+		t.Fatalf("expected direct mid-turn send without cancel, cancels=%d cancelling=%v busy=%v seq=%d queue=%+v",
+			cancelCount, m.cancelling, m.busy, m.turnSeq, m.queue)
+	}
+	if len(sentPrompts) != 2 || sentPrompts[1] != "steer right now" {
+		t.Fatalf("expected composer text dispatched directly, got %+v", sentPrompts)
 	}
 
-	// Pressing esc cancels force-send intent so cancelled turn leaves prompt in queue.
-	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	if m.forceSendQueued {
-		t.Fatal("expected esc to cancel forceSendQueued")
+	// 2. Strict ACP server fallback: if seq=2 returns an error while seq=1 is
+	// still in flight, keep the prompt at the front of m.queue and stay busy on seq=1.
+	m.Update(turnDoneMsg{
+		seq:       2,
+		sessionID: m.sessionID,
+		started:   m.turnStart,
+		prompt:    queuedPrompt{text: "steer right now"},
+		err:       errTest("session already busy"),
+	})
+	if !m.busy || m.turnSeq != 1 {
+		t.Fatalf("expected fallback to keep busy on seq=1, got busy=%v seq=%d", m.busy, m.turnSeq)
 	}
-	m.Update(turnDoneMsg{started: m.turnStart, res: acp.PromptResult{StopReason: "cancelled"}})
-	if m.busy {
-		t.Fatal("should stay idle after cancelled turn without force-send")
+	if len(m.queue) != 1 || m.queue[0].text != "steer right now" {
+		t.Fatalf("expected rejected prompt restored to queue front, got %+v", m.queue)
 	}
-	if len(m.queue) != 1 {
-		t.Fatalf("expected prompt to stay in queue after plain cancel, got %+v", m.queue)
+	for _, b := range m.blocks {
+		if b.kind == bkUser && b.text == "steer right now" {
+			t.Fatal("expected optimistic user block to be removed on strict-server rejection")
+		}
 	}
 
-	// 2. ctrl+enter while idle immediately sends the leftover queued prompt.
-	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
+	// Completing seq=1 auto-dispatches the restored prompt.
+	m.Update(turnDoneMsg{seq: 1, sessionID: m.sessionID, started: m.turnStart, res: acp.PromptResult{StopReason: "end_turn"}})
 	if !m.busy || len(m.queue) != 0 {
-		t.Fatalf("expected idle ctrl+s to dispatch queued prompt immediately, busy=%v queue=%+v", m.busy, m.queue)
+		t.Fatalf("expected restored prompt to dispatch after seq=1 finishes, busy=%v queue=%+v", m.busy, m.queue)
 	}
 
-	// 3. /send <arg> while busy puts <arg> at front of queue and interrupts.
+	// 3. /send <arg> while busy puts <arg> at front and dispatches directly without cancel.
 	m.queue = []queuedPrompt{{text: "later"}}
-	m.cancelling = false
+	prevSeq := m.turnSeq
 	m.submit("/send urgent override")
-	if !m.forceSendQueued || !m.cancelling {
-		t.Fatalf("expected /send to trigger force-send, force=%v cancelling=%v", m.forceSendQueued, m.cancelling)
+	if cancelCount != 0 || m.cancelling || m.turnSeq != prevSeq+1 {
+		t.Fatalf("expected /send to dispatch directly without cancel, cancels=%d cancelling=%v seq=%d", cancelCount, m.cancelling, m.turnSeq)
 	}
-	if len(m.queue) != 2 || m.queue[0].text != "urgent override" {
-		t.Fatalf("expected /send arg at front of queue, got %+v", m.queue)
+	if len(m.queue) != 1 || m.queue[0].text != "later" {
+		t.Fatalf("expected 'later' to remain queued after /send, got %+v", m.queue)
+	}
+	if sentPrompts[len(sentPrompts)-1] != "urgent override" {
+		t.Fatalf("expected urgent override sent, got %+v", sentPrompts)
 	}
 
-	// 4. Clicking the queue strip triggers force-send.
-	m.forceSendQueued = false
-	m.cancelling = false
+	// 4. Clicking the queue strip dispatches the front queued prompt directly without cancel.
 	m.layout()
 	qRow, ok := m.queueStripRow()
 	if !ok {
 		t.Fatal("expected queue strip row to be visible")
 	}
+	prevSeq = m.turnSeq
 	m.Update(tea.MouseClickMsg{X: 20, Y: qRow, Button: tea.MouseLeft})
-	if !m.forceSendQueued || !m.cancelling {
-		t.Fatalf("expected click on queue strip to trigger force-send, force=%v cancelling=%v", m.forceSendQueued, m.cancelling)
+	if cancelCount != 0 || m.cancelling || m.turnSeq != prevSeq+1 || len(m.queue) != 0 {
+		t.Fatalf("expected click on queue strip to send directly without cancel, cancels=%d cancelling=%v seq=%d queue=%+v",
+			cancelCount, m.cancelling, m.turnSeq, m.queue)
+	}
+	if sentPrompts[len(sentPrompts)-1] != "later" {
+		t.Fatalf("expected 'later' dispatched on queue click, got %+v", sentPrompts)
+	}
+}
+
+type errTest string
+
+func (e errTest) Error() string { return string(e) }
+
+func TestEscAndCtrlCProtectRunningSubagentsAndQuietWaitingPhase(t *testing.T) {
+	now := time.Date(2026, 12, 30, 15, 38, 0, 0, time.UTC)
+	m := newFakeModel()
+	m.width, m.height = 100, 30
+	m.nowFn = func() time.Time { return now }
+	cancelCount := 0
+	m.onCancel = func(string) { cancelCount++ }
+
+	m.busy = true
+	m.turnStart = now.Add(-10 * time.Minute)
+	m.bgTasks = []bgTask{
+		{id: "sub-1", kind: "subagent", label: "PR 1 Deck", status: "running", started: now.Add(-10 * time.Minute)},
+		{id: "sub-2", kind: "subagent", label: "PR 2 Mobile", status: "running", started: now.Add(-10 * time.Minute)},
+	}
+
+	// 1. Active phase transitions from Responding to Waiting on 2 subagents once streaming is quiet.
+	m.blocks = []*block{
+		{kind: bkUser, text: "Drive all PRs"},
+		{kind: bkTool, id: "sched-1", toolName: "schedule", title: "Run schedule", status: "in_progress"},
+		{kind: bkText, text: "Continuing to wait.", streaming: true},
+	}
+	m.lastStreamAt = now.Add(-500 * time.Millisecond)
+	if phase, _, _ := m.activePhase(); phase != "Responding" {
+		t.Fatalf("expected Responding while streaming recently, got %q", phase)
+	}
+	m.lastStreamAt = now.Add(-5 * time.Second)
+	if phase, _, _ := m.activePhase(); !strings.Contains(phase, "Waiting on 2 subagents") {
+		t.Fatalf("expected Waiting on 2 subagents once stream is quiet, got %q", phase)
+	}
+
+	// 2. First Esc while subagents are running MUST NOT send session/cancel; warns instead.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cancelCount != 0 || m.cancelling {
+		t.Fatalf("first Esc with active subagents must not cancel, cancels=%d cancelling=%v", cancelCount, m.cancelling)
+	}
+	if !strings.Contains(m.toast, "2 subagents running") || !strings.Contains(m.toast, "press esc again") {
+		t.Fatalf("expected confirmation toast on first Esc, got %q", m.toast)
+	}
+
+	// Typing another key disarms the double-Esc confirmation.
+	m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cancelCount != 0 || m.cancelling {
+		t.Fatalf("Esc after another key must re-arm rather than cancel immediately, cancels=%d", cancelCount)
+	}
+
+	// Second consecutive Esc within bgCancelConfirmWindow confirms force-stop.
+	now = now.Add(1 * time.Second)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cancelCount != 1 || !m.cancelling {
+		t.Fatalf("second Esc within confirm window should send session/cancel, cancels=%d cancelling=%v", cancelCount, m.cancelling)
+	}
+
+	// 3. First Ctrl+C while subagents are running warns instead of calling session/cancel; second exits.
+	m.cancelling = false
+	cancelCount = 0
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cancelCount != 0 || m.cancelling || isQuitCmd(cmd) {
+		t.Fatalf("first Ctrl+C with active subagents must warn without cancelling/quitting, cancels=%d cancelling=%v quit=%v",
+			cancelCount, m.cancelling, isQuitCmd(cmd))
+	}
+	if !strings.Contains(m.toast, "2 subagents running") || !strings.Contains(m.toast, "press ctrl+c again to exit") {
+		t.Fatalf("unexpected Ctrl+C warning toast: %q", m.toast)
+	}
+	now = now.Add(500 * time.Millisecond)
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if !isQuitCmd(cmd) {
+		t.Fatal("second Ctrl+C within window should still exit")
 	}
 }

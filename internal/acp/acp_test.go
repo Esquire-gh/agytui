@@ -477,3 +477,103 @@ func TestFetchUsageEphemeralSessionIsolation(t *testing.T) {
 		t.Fatalf("ephemeral /usage updates leaked to main handler: %+v", leaked)
 	}
 }
+
+func TestConcurrentSessionPromptHandoff(t *testing.T) {
+	updates := make(chan Update, 8)
+	h := newHarness(Handlers{
+		Update: func(u Update) {
+			updates <- u
+		},
+	})
+	defer h.cleanup()
+
+	// Mock agent: accepts prompt #1, then while #1 is open receives prompt #2
+	// (no session/cancel!), resolves #1 with end_turn, streams reply for #2,
+	// and resolves #2 with end_turn.
+	agentErr := make(chan string, 1)
+	go func() {
+		req1 := h.recv(t)
+		if req1.Method != "session/prompt" {
+			agentErr <- "expected first session/prompt, got " + req1.Method
+			return
+		}
+		req2 := h.recv(t)
+		if req2.Method != "session/prompt" {
+			agentErr <- "expected second session/prompt without session/cancel, got " + req2.Method
+			return
+		}
+		// Handoff: resolve #1 immediately with end_turn.
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(req1.ID),
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+		// Stream response for #2 and resolve #2.
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": "s1",
+				"update": map[string]any{
+					"sessionUpdate": "agent_message_chunk",
+					"content":       map[string]any{"type": "text", "text": "subagents still running"},
+				},
+			},
+		})
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(req2.ID),
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+		agentErr <- ""
+	}()
+
+	type callOut struct {
+		res PromptResult
+		err error
+	}
+	done1 := make(chan callOut, 1)
+	done2 := make(chan callOut, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	go func() {
+		var res PromptResult
+		err := h.client.Call(ctx, "session/prompt", map[string]any{
+			"sessionId": "s1",
+			"prompt":    []map[string]any{{"type": "text", "text": "start subagents"}},
+		}, &res)
+		done1 <- callOut{res: res, err: err}
+	}()
+	// Small stagger so prompt #1 is written first.
+	time.Sleep(20 * time.Millisecond)
+	go func() {
+		var res PromptResult
+		err := h.client.Call(ctx, "session/prompt", map[string]any{
+			"sessionId": "s1",
+			"prompt":    []map[string]any{{"type": "text", "text": "status?"}},
+		}, &res)
+		done2 <- callOut{res: res, err: err}
+	}()
+
+	r1 := <-done1
+	r2 := <-done2
+	if msg := <-agentErr; msg != "" {
+		t.Fatal(msg)
+	}
+	if r1.err != nil || r1.res.StopReason != "end_turn" {
+		t.Fatalf("unexpected prompt #1 result: %+v", r1)
+	}
+	if r2.err != nil || r2.res.StopReason != "end_turn" {
+		t.Fatalf("unexpected prompt #2 result: %+v", r2)
+	}
+	select {
+	case u := <-updates:
+		if u.Text() != "subagents still running" {
+			t.Fatalf("unexpected streamed text: %q", u.Text())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for streamed update")
+	}
+}

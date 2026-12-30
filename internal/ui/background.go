@@ -95,6 +95,7 @@ var (
 	reSubKilled      = regexp.MustCompile(`Successfully killed\s+(\d+)\s+subagent\(s\)`)
 	reSubKilledRoles = regexp.MustCompile(`Killed roles:\s*([^\r\n]+)`)
 	reSubActiveList  = regexp.MustCompile(`You have\s+(\d+)\s+active subagent\(s\):`)
+	reMsgSentTo      = regexp.MustCompile(`^Message sent to "([^"]+)"`)
 	reTimerDur       = regexp.MustCompile(`^Timer:\s*([0-9a-z.]+)\b`)
 )
 
@@ -207,7 +208,8 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 			!bytes.Contains(raw, []byte("manage_subagents")) &&
 			!bytes.Contains(raw, []byte("invoke_subagent")) &&
 			!bytes.Contains(raw, []byte("Successfully killed")) &&
-			!bytes.Contains(raw, []byte("active subagent(s):")) {
+			!bytes.Contains(raw, []byte("active subagent(s):")) &&
+			!bytes.Contains(raw, []byte("Message sent to ")) {
 			continue
 		}
 		var step transcriptStep
@@ -364,6 +366,17 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 			continue
 		}
 
+		// 3b. Parent messaged an existing subagent, reviving it.
+		if strings.HasPrefix(body, `Message sent to "`) {
+			if mm := reMsgSentTo.FindStringSubmatch(body); len(mm) == 2 {
+				if t := byID[strings.TrimSpace(mm[1])]; t != nil && t.kind == "subagent" {
+					t.status = "running"
+					t.ended = time.Time{}
+				}
+			}
+			continue
+		}
+
 		// 4. Explicit cancellation notice or empty manage_task(list) reconciliation
 		if strings.HasPrefix(body, `Task "`) {
 			if cm := reTaskCancel.FindStringSubmatch(body); len(cm) == 2 {
@@ -473,6 +486,10 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 							st := strings.ToLower(strings.TrimSpace(e.State))
 							if st != "killed" && st != "done" && st != "cancelled" && st != "canceled" && st != "stopped" {
 								activeIDs[id] = true
+								if t := byID[id]; t != nil && t.kind == "subagent" && (st == "running" || st == "working" || st == "waiting_for_dependents") {
+									t.status = "running"
+									t.ended = time.Time{}
+								}
 							}
 							if t := byID[id]; t != nil && e.Role != "" && strings.HasPrefix(t.label, "subagent ") {
 								t.label = e.Role
@@ -528,9 +545,6 @@ func inspectSubagentLog(path, parentSessionID string) (steps int, status string)
 	if steps == 0 && len(data) > 0 {
 		steps = 1
 	}
-	if parentSessionID != "" && bytes.Contains(data, []byte(`Message sent to "`+parentSessionID+`"`)) {
-		return steps, "done"
-	}
 	trimmed := bytes.TrimRight(data, "\r\n")
 	if len(trimmed) > 0 {
 		lastLine := trimmed
@@ -543,6 +557,35 @@ func inspectSubagentLog(path, parentSessionID string) (steps int, status string)
 		if json.Unmarshal(lastLine, &last) == nil {
 			if strings.EqualFold(last.Status, "CANCELED") || strings.EqualFold(last.Status, "CANCELLED") {
 				return steps, "cancelled"
+			}
+		}
+	}
+	if parentSessionID != "" {
+		// In raw transcript.jsonl lines, quotes inside "content" are JSON-escaped (\"),
+		// while synthetic/plain fixtures may contain unescaped quotes. Match whichever
+		// occurs latest in the log.
+		idx := bytes.LastIndex(trimmed, []byte(`Message sent to \"`+parentSessionID+`\"`))
+		if alt := bytes.LastIndex(trimmed, []byte(`Message sent to "`+parentSessionID+`"`)); alt > idx {
+			idx = alt
+		}
+		if idx >= 0 {
+			// A subagent may send a progress update and later be revived by a
+			// parent `send_message`. Only treat it as done when nothing beyond
+			// its single closing reply followed the message to parent.
+			rest := trimmed[idx:]
+			nl := bytes.IndexByte(rest, '\n')
+			if nl < 0 {
+				return steps, "done"
+			}
+			after := bytes.TrimSpace(rest[nl+1:])
+			if len(after) == 0 {
+				return steps, "done"
+			}
+			if bytes.IndexByte(after, '\n') < 0 {
+				var tail transcriptStep
+				if json.Unmarshal(after, &tail) == nil && tail.Type == "PLANNER_RESPONSE" && len(tail.ToolCalls) == 0 {
+					return steps, "done"
+				}
 			}
 		}
 	}

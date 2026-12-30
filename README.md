@@ -21,7 +21,7 @@ A fast, keyboard- and mouse-friendly terminal UI for Antigravity, built as a ful
   - **Image & screenshot paste**: press `ctrl+v` / `cmd+v` to attach a clipboard screenshot (macOS `pngpaste` or zero-dependency `osascript` + `sips`; Linux `wl-paste` / `xclip`), drag & drop image files into the terminal, or run `/image <path>`.
   - **Click, drag-select, copy, cut & paste** in both the chat transcript (drag auto-copies with a transient footer toast; double-click word; triple-click line; right-click copy/paste) and the multiline input box (click places cursor, drag selects, `cmd/ctrl+c` copies selection, `cmd/ctrl+x` cuts, `cmd/ctrl+v` pastes).
   - **Side questions with follow-ups (`/btw`)**: fork the current conversation into a docked bottom drawer that runs concurrently alongside an active turn without polluting the main transcript; ask multi-turn follow-ups in the same fork, press `esc` anytime to return immediately to the main session (minimized to a clickable `✦ /btw` strip while running in the background), `ctrl+c` to stop `/btw`, `ctrl+n` for a fresh fork, or `ctrl+w` / `/btw close` to discard.
-  - **Prompt queueing while busy**: press `enter` while the agent is working to queue follow-up prompts (including attached images); press `ctrl+enter` (or `/send`, or click the queue strip) to interrupt and force-send the next queued prompt immediately; press `↑` on an empty input to pop a queued prompt back to edit.
+  - **Prompt queueing & live mid-turn sending**: press `enter` while the agent is working to queue follow-up prompts (including attached images); press `ctrl+enter` (or `/send`, or click the queue strip) to send the next prompt straight into the active session without cancelling running subagents or background tasks; press `↑` on an empty input to pop a queued prompt back to edit.
   - **Inline `@file` fuzzy picker**, **`!command` local shell** (runs locally without spending model quota), **prompt history (`↑`/`↓`)**, and **`$EDITOR` handoff (`ctrl+g` / `/editor`)**.
   - **Interactive `/config` modal & live mid-turn switching**: inspect and switch every ACP config option advertised by `agy acp` (`/effort`, `/model`, `/mode`, `/config`) even while a turn is running.
 - **Terminal workspace integration**:
@@ -78,7 +78,7 @@ agytui -agent "agy acp"              # override the ACP agent command
 | `/model [name]` | Switch model (works mid-turn) |
 | `/mode [name]` | Switch approval mode (`default`, `accept-edits`, `auto`, `plan`; works mid-turn) |
 | `/effort [level]` | Switch thinking level (`low`, `medium`, `high`, `xhigh`; works mid-turn) |
-| `/send [prompt]` | Interrupt the current turn and force-send the next queued prompt (or `ctrl+enter`) |
+| `/send [prompt]` | Send the next queued prompt immediately into the active session without cancelling subagents (or `ctrl+enter`) |
 | `/image [path]` | Attach an image file or clipboard screenshot (`/image clear` to remove) |
 | `/thinking` | Toggle expanded thinking traces (`ctrl+t`) |
 | `/copy` | Copy active selection or last assistant response (`ctrl+y`) |
@@ -95,10 +95,10 @@ Any other `/command` is forwarded to `agy acp`, so Antigravity's own slash comma
 | Input | Action |
 |---|---|
 | `enter` | Send prompt (or queue follow-up while agent is working) |
-| `ctrl+enter` | Interrupt active turn and force-send next queued prompt (or current input) |
-| `ctrl+c` | Copy selection → interrupt active agent (press twice within 2s to exit `agytui`) |
+| `ctrl+enter` | Send next queued prompt (or current input) immediately without stopping subagents |
+| `ctrl+c` | Copy selection → interrupt active agent (warns if subagents are running; press twice within 2s to exit `agytui`) |
 | `shift+enter`, `alt+enter`, `ctrl+j`, `\`+`enter` | Insert newline |
-| `esc` | Clear selection → dismiss popup → cancel active turn → clear input / attachments |
+| `esc` | Clear selection → dismiss popup → cancel active turn (press twice when subagents are running) → clear input / attachments |
 | `@file` | Fuzzy-pick a workspace file into your prompt |
 | `!command` | Run a local shell command in the transcript |
 | `ctrl+v` / `cmd+v` | Paste clipboard screenshot (or text / dropped image path) |
