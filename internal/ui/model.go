@@ -1301,6 +1301,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case linkOpenErrMsg:
+		return m, m.showToast("could not open " + msg.label + ": " + msg.err.Error())
+
 	case tea.PasteMsg:
 		if len(m.perms) > 0 || m.cfgModal.open || m.usageModal.open || m.tasksModal.open || m.helpModal.open {
 			return m, nil

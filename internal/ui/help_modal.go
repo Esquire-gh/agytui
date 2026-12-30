@@ -71,7 +71,7 @@ var helpSections = []helpSection{
 			{"ctrl+v / cmd+v", "paste screenshot image or text (drag & drop files works too)"},
 			{"ctrl+g", "open prompt in $VISUAL / $EDITOR"},
 			{"↑↓ / pgup / pgdn", "history / multiline / scroll transcript (mouse wheel works)"},
-			{"mouse drag", "select & auto-copy chat text (2× word, 3× line, right-click)"},
+			{"mouse drag", "select & auto-copy chat text (2× word, 3× line, click links to open, right-click)"},
 		},
 	},
 }

@@ -2,7 +2,11 @@ package ui
 
 import (
 	"fmt"
+	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -12,12 +16,160 @@ import (
 	ansi "github.com/charmbracelet/x/ansi"
 )
 
-// Hookable clipboard functions so tests can verify copy/paste without mutating
-// the host OS clipboard.
+// Hookable clipboard and link-opener functions so tests can verify copy/paste
+// and hyperlink clicks without mutating host OS state.
 var (
-	clipboardWrite = copyToClipboard
-	clipboardRead  = readSystemClipboard
+	clipboardWrite   = copyToClipboard
+	clipboardRead    = readSystemClipboard
+	openExternalLink = defaultOpenExternalLink
 )
+
+type linkOpenErrMsg struct {
+	label string
+	err   error
+}
+
+func defaultOpenExternalLink(target string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", target)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", target)
+	default:
+		cmd = exec.Command("xdg-open", target)
+	}
+	return cmd.Start()
+}
+
+// hyperlinkAt returns the OSC 8 hyperlink URL covering visual column col in an
+// ANSI-styled line, or "" if no hyperlink covers that cell.
+func hyperlinkAt(line string, col int) string {
+	if col < 0 || !strings.Contains(line, "\x1b]8;") {
+		return ""
+	}
+	var state byte
+	curCol := 0
+	activeURL := ""
+	rest := line
+	for len(rest) > 0 {
+		seq, w, n, newState := ansi.DecodeSequence(rest, state, nil)
+		state = newState
+		rest = rest[n:]
+		if w == 0 {
+			if strings.HasPrefix(seq, "\x1b]8;") {
+				activeURL = parseOSC8URL(seq)
+			}
+			continue
+		}
+		if col >= curCol && col < curCol+w {
+			return activeURL
+		}
+		curCol += w
+		if curCol > col {
+			break
+		}
+	}
+	return ""
+}
+
+func parseOSC8URL(seq string) string {
+	body := strings.TrimPrefix(seq, "\x1b]8;")
+	body = strings.TrimSuffix(body, "\x07")
+	body = strings.TrimSuffix(body, "\x1b\\")
+	idx := strings.IndexByte(body, ';')
+	if idx < 0 {
+		return ""
+	}
+	return strings.TrimSpace(body[idx+1:])
+}
+
+// resolveLinkTarget validates and normalizes an OSC 8 URL into a safe OS open
+// target (http/https URL, decoded absolute local path from file://, or an
+// existing file relative to cwd).
+func resolveLinkTarget(rawURL, cwd string) (target, label string, ok bool) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return "", "", false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", "", false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		lbl := u.Host
+		if u.Path != "" && u.Path != "/" {
+			lbl += u.Path
+		}
+		if lbl == "" {
+			lbl = rawURL
+		}
+		return rawURL, truncateTo(lbl, 44), true
+	case "file":
+		p := u.Path
+		if p == "" {
+			return "", "", false
+		}
+		p = filepath.Clean(p)
+		if !filepath.IsAbs(p) {
+			return "", "", false
+		}
+		return p, filepath.Base(p), true
+	case "":
+		p := u.Path
+		if p == "" || strings.HasPrefix(p, "-") {
+			return "", "", false
+		}
+		full := p
+		if !filepath.IsAbs(full) {
+			if cwd == "" {
+				return "", "", false
+			}
+			full = filepath.Join(cwd, full)
+		}
+		full = filepath.Clean(full)
+		if _, err := os.Stat(full); err != nil {
+			return "", "", false
+		}
+		return full, filepath.Base(full), true
+	default:
+		return "", "", false
+	}
+}
+
+func (m *model) linkAtScreen(x, y int) string {
+	bh := m.bodyHeight()
+	if y < m.bodyTop || y >= m.bodyTop+bh {
+		return ""
+	}
+	lineIdx := m.scroll + (y - m.bodyTop)
+	if lineIdx < 0 || lineIdx >= len(m.lastLines) {
+		return ""
+	}
+	return hyperlinkAt(m.lastLines[lineIdx], x)
+}
+
+func (m *model) openLinkAtScreen(x, y int) tea.Cmd {
+	raw := m.linkAtScreen(x, y)
+	if raw == "" {
+		return nil
+	}
+	target, label, ok := resolveLinkTarget(raw, m.cwd)
+	if !ok {
+		return nil
+	}
+	opener := openExternalLink
+	return tea.Batch(
+		m.showToast("↗ opened "+label),
+		func() tea.Msg {
+			if err := opener(target); err != nil {
+				return linkOpenErrMsg{label: label, err: err}
+			}
+			return nil
+		},
+	)
+}
 
 func readSystemClipboard() (string, error) {
 	for _, spec := range [][]string{
@@ -609,6 +761,12 @@ func (m *model) handleMouseClick(msg tea.MouseClickMsg) tea.Cmd {
 					return m.copyWithToast(txt, "copied")
 				}
 			}
+			if raw := m.linkAtScreen(msg.X, msg.Y); raw != "" {
+				if target, _, ok := resolveLinkTarget(raw, m.cwd); ok {
+					return m.copyWithToast(target, "copied")
+				}
+				return m.copyWithToast(raw, "copied")
+			}
 			// Copy clicked block text if available, otherwise last assistant response.
 			if txt := m.blockTextAtScreenY(msg.Y); txt != "" {
 				return m.copyWithToast(txt, "copied")
@@ -664,6 +822,9 @@ func (m *model) handleMouseRelease(msg tea.MouseReleaseMsg) tea.Cmd {
 		m.sel.dragging = false
 		if !m.sel.moved {
 			m.sel.clear()
+			if cmd := m.openLinkAtScreen(msg.X, msg.Y); cmd != nil {
+				return cmd
+			}
 			return m.handleClick(msg.Y)
 		}
 		if m.sel.active {

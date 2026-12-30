@@ -283,17 +283,105 @@ func opencodeMarkdownStyle() glamouransi.StyleConfig {
 	}
 }
 
-// simplifyLinks keeps link text and drops the URL, except for web links that
-// point somewhere else than their own label.
+// simplifyLinks strips markdown link syntax down to plain text for non-ANSI
+// surfaces such as OSC 7501 status previews.
 func simplifyLinks(md string) string {
 	return linkRe.ReplaceAllStringFunc(md, func(m string) string {
 		sub := linkRe.FindStringSubmatch(m)
-		text, url := sub[1], sub[2]
-		if strings.HasPrefix(url, "http") && text != url {
-			return text + " (" + url + ")"
+		text, u := sub[1], sub[2]
+		if strings.HasPrefix(u, "http") && text != u {
+			return text + " (" + u + ")"
 		}
 		return text
 	})
+}
+
+// linkifyBareFileURLs wraps bare file:// URLs outside fenced code blocks,
+// inline code spans, angle-bracket autolinks, and markdown link destinations
+// in <file://...> so glamour renders them as clickable OSC 8 hyperlinks.
+func linkifyBareFileURLs(md string) string {
+	if !strings.Contains(md, "file://") {
+		return md
+	}
+	lines := strings.Split(md, "\n")
+	inFence := false
+	fenceChar := byte(0)
+	for li, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			ch := trimmed[0]
+			if !inFence {
+				inFence = true
+				fenceChar = ch
+			} else if ch == fenceChar {
+				inFence = false
+				fenceChar = 0
+			}
+			continue
+		}
+		if inFence || !strings.Contains(line, "file://") {
+			continue
+		}
+		lines[li] = linkifyBareFileURLsLine(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func linkifyBareFileURLsLine(line string) string {
+	var sb strings.Builder
+	sb.Grow(len(line) + 16)
+	i := 0
+	for i < len(line) {
+		// Skip inline backtick code spans verbatim.
+		if line[i] == '`' {
+			ticks := 1
+			for i+ticks < len(line) && line[i+ticks] == '`' {
+				ticks++
+			}
+			delim := line[i : i+ticks]
+			end := strings.Index(line[i+ticks:], delim)
+			if end >= 0 {
+				sb.WriteString(line[i : i+ticks+end+ticks])
+				i += ticks + end + ticks
+				continue
+			}
+		}
+		if strings.HasPrefix(line[i:], "file://") {
+			var prev byte
+			if i > 0 {
+				prev = line[i-1]
+			}
+			if prev != '(' && prev != '<' && prev != '[' && prev != '"' && prev != '\'' {
+				j := i + len("file://")
+				for j < len(line) {
+					c := line[j]
+					if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ')' || c == '>' || c == ']' || c == '"' || c == '\'' || c == '`' {
+						break
+					}
+					j++
+				}
+				// Trim trailing sentence punctuation.
+				for j > i+len("file://") {
+					last := line[j-1]
+					if last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' {
+						j--
+						continue
+					}
+					break
+				}
+				if j > i+len("file://") {
+					sb.WriteByte('<')
+					sb.WriteString(line[i:j])
+					sb.WriteByte('>')
+					i = j
+					continue
+				}
+			}
+		}
+		sb.WriteByte(line[i])
+		i++
+	}
+	return sb.String()
 }
 
 func markdown(s string, width int) string {
@@ -306,13 +394,15 @@ func markdown(s string, width int) string {
 		r, err = glamour.NewTermRenderer(
 			glamour.WithStyles(opencodeMarkdownStyle()),
 			glamour.WithWordWrap(width),
+			glamour.WithHyperlinkMode(glamouransi.HyperlinkModeInline),
+			glamour.WithInlineTableLinks(true),
 		)
 		if err != nil {
 			return ansi.Wordwrap(s, width, " ")
 		}
 		rendCache[width] = r
 	}
-	out, err := r.Render(simplifyLinks(s))
+	out, err := r.Render(linkifyBareFileURLs(s))
 	if err != nil {
 		return ansi.Wordwrap(s, width, " ")
 	}
@@ -344,13 +434,15 @@ func markdownOnPanel(s string, width int) string {
 		r, err = glamour.NewTermRenderer(
 			glamour.WithStyles(opencodePanelMarkdownStyle()),
 			glamour.WithWordWrap(width),
+			glamour.WithHyperlinkMode(glamouransi.HyperlinkModeInline),
+			glamour.WithInlineTableLinks(true),
 		)
 		if err != nil {
 			return ansi.Wordwrap(s, width, " ")
 		}
 		panelRendCache[width] = r
 	}
-	out, err := r.Render(simplifyLinks(s))
+	out, err := r.Render(linkifyBareFileURLs(s))
 	if err != nil {
 		return ansi.Wordwrap(s, width, " ")
 	}
