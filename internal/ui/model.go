@@ -123,6 +123,7 @@ type model struct {
 	usageModal usageModal
 	tasksModal tasksModal
 	helpModal  helpModal
+	btw        btwModal
 	scache     sessionCache
 
 	// attaching captures the history the agent replays during session/load
@@ -240,6 +241,7 @@ func New(c *acp.Client, ev chan Event, sess acp.SessionResult, cwd string, opts 
 		ev:        ev,
 		cwd:       cwd,
 		input:     ta,
+		btw:       newBtwModal(),
 		follow:    true,
 		groups:    map[string]bool{},
 		histIdx:   -1,
@@ -305,6 +307,9 @@ func (m *model) Init() tea.Cmd {
 		cmds = append(cmds, cmd)
 	}
 	if cmd := m.prefetchSessions("cwd"); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if cmd := m.prefetchUsage(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
 	if cmd := gitBranchCmd(m.cwd); cmd != nil {
@@ -473,6 +478,15 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 		return true, m.openUsageModal(usageTabContext)
 	case "/tasks", "/subagents", "/bg":
 		return true, m.openTasksModal()
+	case "/btw":
+		return true, m.handleBtwCommand(arg)
+	case "/model", "/mode", "/effort":
+		id := map[string]string{"/model": "model", "/mode": "mode", "/effort": "thought_level"}[cmd]
+		if arg == "" {
+			m.openOptions(id)
+			return true, nil
+		}
+		return true, m.setConfig(id, arg)
 	case "/send", "/now":
 		if arg != "" {
 			m.recordHistory(arg)
@@ -482,22 +496,15 @@ func (m *model) slash(text string) (bool, tea.Cmd) {
 	}
 
 	if m.busy {
-		// Session-mutating built-ins wait until idle so we never clobber an active turn.
+		// Session-switching built-ins wait until idle so we never clobber an active turn.
 		switch cmd {
-		case "/model", "/mode", "/effort", "/sessions", "/resume", "/fork", "/new":
+		case "/sessions", "/resume", "/fork", "/new":
 			return true, m.showToast("wait for the current turn to finish (or press esc) before running " + cmd)
 		}
 		return false, nil
 	}
 
 	switch cmd {
-	case "/model", "/mode", "/effort":
-		id := map[string]string{"/model": "model", "/mode": "mode", "/effort": "thought_level"}[cmd]
-		if arg == "" {
-			m.openOptions(id)
-			return true, nil
-		}
-		return true, m.setConfig(id, arg)
 	case "/sessions", "/resume":
 		if arg != "" {
 			return true, m.beginAttach(arg, false)
@@ -762,11 +769,12 @@ func (m *model) closeModals() {
 	m.usageModal.open = false
 	m.tasksModal.open = false
 	m.helpModal.open = false
+	m.btw.open = false
 }
 
 func (m *model) hasModalOpen() bool {
 	return len(m.perms) > 0 || m.cfgModal.open || m.optPick.open || m.pick.open ||
-		m.usageModal.open || m.tasksModal.open || m.helpModal.open
+		m.usageModal.open || m.tasksModal.open || m.helpModal.open || m.btw.open
 }
 
 func (m *model) notice(s string) {
@@ -854,7 +862,7 @@ func (m *model) updatePalette() {
 func (m *model) allCommands() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, n := range []string{"resume", "new", "fork", "config", "usage", "context", "tasks", "send", "model", "mode", "effort", "image", "thinking", "copy", "editor", "clear", "help", "exit", "quit"} {
+	for _, n := range []string{"btw", "resume", "new", "fork", "config", "usage", "context", "tasks", "send", "model", "mode", "effort", "image", "thinking", "copy", "editor", "clear", "help", "exit", "quit"} {
 		out = append(out, n)
 		seen[n] = true
 	}
@@ -869,7 +877,7 @@ func (m *model) allCommands() []string {
 
 func isBuiltInSlash(cmd string) bool {
 	switch strings.ToLower(strings.TrimSpace(cmd)) {
-	case "/sessions", "/resume", "/new", "/fork", "/config", "/settings", "/usage", "/quota", "/tasks", "/subagents", "/bg", "/send", "/now", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
+	case "/btw", "/sessions", "/resume", "/new", "/fork", "/config", "/settings", "/usage", "/quota", "/tasks", "/subagents", "/bg", "/send", "/now", "/model", "/mode", "/effort", "/image", "/attach", "/thinking", "/copy", "/editor", "/context", "/clear", "/help", "/quit", "/exit", "/q":
 		return true
 	}
 	return false
@@ -877,6 +885,8 @@ func isBuiltInSlash(cmd string) bool {
 
 func (m *model) commandDesc(cmd string) string {
 	switch cmd {
+	case "/btw":
+		return "ask a side question with follow-ups (runs alongside main chat)"
 	case "/resume", "/sessions":
 		return "resume or switch session"
 	case "/new":
@@ -956,10 +966,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		if m.busy || m.attaching != "" || m.pick.loading || m.hasActiveShell() || m.hasActiveBackground() ||
+			m.btw.busy || m.btw.forking ||
 			(m.usageModal.open && (m.usageModal.loading || m.usageModal.refreshing)) {
 			return m, tick()
 		}
 		return m, nil
+
+	case btwForkDoneMsg:
+		return m, m.applyBtwForkDone(msg)
+
+	case btwTurnDoneMsg:
+		return m, m.applyBtwTurnDone(msg)
 
 	case usageFetchMsg:
 		m.applyUsageFetchMsg(msg)
@@ -1137,6 +1154,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.bgTasks = nil
 		m.subRoles = nil
 		m.cancelling = false
+		m.closeBtwSession()
 		m.notice("started a new session " + shortID(m.sessionID))
 		return m, tea.Batch(m.prefetchSessions("cwd"), m.reportStatus("idle", "", ""), m.reportResumeCmd())
 
@@ -1175,6 +1193,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.PasteMsg:
 		if len(m.perms) > 0 || m.cfgModal.open || m.usageModal.open || m.tasksModal.open || m.helpModal.open {
 			return m, nil
+		}
+		if m.btw.open {
+			normalized := strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", "\n"), "\r", "\n")
+			var cmd tea.Cmd
+			m.btw.input, cmd = m.btw.input.Update(tea.PasteMsg{Content: normalized})
+			return m, cmd
 		}
 		if m.optPick.open {
 			clean := strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " ")
@@ -1247,6 +1271,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.btw.open && msg.Y >= m.headerHeight()+m.bodyHeight() {
+			if msg.Button == tea.MouseWheelUp {
+				m.btwModalScroll(-3)
+			} else {
+				m.btwModalScroll(3)
+			}
+			return m, nil
+		}
 		if m.optPick.open {
 			if msg.Button == tea.MouseWheelUp {
 				m.optPickWheel(-1)
@@ -1286,8 +1318,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handleMouseRelease(msg)
 
 	default:
-		// Forward non-key messages (e.g. cursor.BlinkMsg) to the textarea so the
+		// Forward non-key messages (e.g. cursor.BlinkMsg) to the active textarea so the
 		// virtual cursor blinks and stays in sync.
+		if m.btw.open {
+			var cmd tea.Cmd
+			m.btw.input, cmd = m.btw.input.Update(msg)
+			return m, cmd
+		}
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		return m, cmd
@@ -1309,7 +1346,7 @@ func (m *model) handleClick(y int) tea.Cmd {
 		m.tasksModalClick(y)
 		return nil
 	}
-	if m.usageModal.open || m.helpModal.open {
+	if m.usageModal.open || m.helpModal.open || m.btw.open {
 		return nil
 	}
 	if m.optPick.open {
@@ -1369,6 +1406,11 @@ func (m *model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// /help modal captures everything while open
 	if m.helpModal.open {
 		return m.handleHelpModalKey(msg)
+	}
+
+	// /btw side-question modal captures everything while open
+	if m.btw.open {
+		return m.handleBtwModalKey(msg)
 	}
 
 	// the option picker (/model, /effort, /mode) captures everything while open
@@ -1797,12 +1839,22 @@ func (m *model) handleEvent(e Event) []tea.Cmd {
 	}
 	u := *e.Update
 	debugf("update %s", u.SessionUpdate)
+	if m.btw.sessionID != "" && u.SessionID == m.btw.sessionID {
+		m.applyBtwUpdate(u)
+		return cmds
+	}
 	if m.attaching != "" {
+		if !m.attachFork && u.SessionID != "" && u.SessionID != m.attaching {
+			return cmds
+		}
 		// session/load replays the history as normal updates; hold them until
 		// the agent stops talking, then draw them in one pass.
 		m.replay = append(m.replay, u)
 		m.attachSeq++
 		cmds = append(cmds, settleAttach(m.attachSeq))
+		return cmds
+	}
+	if u.SessionID != "" && m.sessionID != "" && u.SessionID != m.sessionID {
 		return cmds
 	}
 	prevTitle := m.title
@@ -2277,6 +2329,9 @@ func (m *model) headerView() string {
 }
 
 func (m *model) composerView() string {
+	if m.btw.open {
+		return m.btwDrawerView()
+	}
 	w := m.width
 	outerPad, cardW, textW := m.composerGeometry()
 	m.input.SetWidth(textW)
@@ -2306,6 +2361,11 @@ func (m *model) composerView() string {
 	// Pinned live background subagents & shells strip when any are running.
 	if bgStrip := m.bgStripView(outerPad, cardW); len(bgStrip) > 0 {
 		rows = append(rows, bgStrip...)
+	}
+
+	// Pinned minimized /btw side-question strip when active in the background.
+	if btwStrip := m.btwStripView(outerPad, cardW); len(btwStrip) > 0 {
+		rows = append(rows, btwStrip...)
 	}
 
 	// Queued follow-up prompt strip while the agent is working.
@@ -2462,6 +2522,12 @@ func (m *model) footerView() string {
 		hints = []string{"↑↓ select · r refresh · esc close", "r refresh · esc"}
 	case m.helpModal.open:
 		hints = []string{"↑↓ / pgup / pgdn scroll · esc close", "↑↓ scroll · esc"}
+	case m.btw.open:
+		if m.btw.busy {
+			hints = []string{"esc main · ^c stop /btw · enter queue · pgup/pgdn scroll · ^w close", "esc main · ^c stop /btw"}
+		} else {
+			hints = []string{"esc main · enter follow-up · ^y copy · ^n new fork · ^w close", "esc main · enter send · ^w close"}
+		}
 	case m.optPick.open:
 		hints = []string{"↑↓ move · enter select · type to filter · esc close", "↑↓ · enter select · esc"}
 	case m.pick.open:
@@ -2534,7 +2600,11 @@ func (m *model) permView() string {
 	if len(m.perms) > 1 {
 		titleRight = fmt.Sprintf("+%d queued · esc deny", len(m.perms)-1)
 	}
-	lines = append(lines, paintPanel(spread(stModalTitle.Render("Permission required"), stModalHint.Render(titleRight), inner), inner))
+	permTitle := "Permission required"
+	if req.SessionID != "" && req.SessionID == m.btw.sessionID {
+		permTitle = "Permission required (/btw)"
+	}
+	lines = append(lines, paintPanel(spread(stModalTitle.Render(permTitle), stModalHint.Render(titleRight), inner), inner))
 	lines = append(lines, paintPanel(stPanelRule.Render(strings.Repeat("─", inner)), inner))
 	lines = append(lines, paintPanel(stPanelBold.Render(truncateTo(req.ToolCall, inner)), inner))
 
@@ -2776,6 +2846,7 @@ func shortID(id string) string {
 }
 
 const helpText = `built-in commands
+  /btw [question]  side question with follow-ups (works while busy)
   /usage           account quota progress bars & session token usage
   /context         context window progress bar & session metadata
   /tasks           live subagents & background shells

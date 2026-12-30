@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"math"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Esquire-gh/agytui/internal/acp"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -60,11 +63,78 @@ type usageModal struct {
 	scroll     int
 }
 
-// Hookable fetcher and clock for deterministic unit tests.
+// Hookable fetchers and clock for deterministic unit tests.
 var (
-	fetchUsageFn = fetchAgyUsage
-	usageNow     = time.Now
+	fetchUsageFn    = fetchAgyUsage
+	fetchACPUsageFn = fetchACPUsage
+	usageNow        = time.Now
 )
+
+const usageFreshTTL = 15 * time.Second
+
+func fetchACPUsage(ctx context.Context, c *acp.Client, cwd string) (*quotaData, error) {
+	if c == nil {
+		return nil, fmt.Errorf("no active ACP client")
+	}
+	raw, err := c.FetchUsage(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	return parseACPUsageMarkdown(raw)
+}
+
+var (
+	reACPQuotaGroup  = regexp.MustCompile(`^-\s+\*\*([^*]+)\*\*\s*$`)
+	reACPQuotaBucket = regexp.MustCompile(`^-\s+([^:]+):\s*([0-9]+(?:\.[0-9]+)?)%(?:\s*\(resets\s+([^)]+)\))?`)
+)
+
+// parseACPUsageMarkdown parses the markdown summary returned by `agy acp`'s
+// built-in `/usage` slash command.
+func parseACPUsageMarkdown(raw string) (*quotaData, error) {
+	out := &quotaData{}
+	inQuota := false
+	curGroup := -1
+	for _, line := range strings.Split(raw, "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" {
+			continue
+		}
+		if strings.HasPrefix(trim, "###") {
+			inQuota = strings.Contains(strings.ToLower(trim), "quota")
+			curGroup = -1
+			continue
+		}
+		if !inQuota {
+			continue
+		}
+		if m := reACPQuotaGroup.FindStringSubmatch(trim); len(m) == 2 {
+			out.Groups = append(out.Groups, quotaGroup{Name: strings.TrimSpace(m[1])})
+			curGroup = len(out.Groups) - 1
+			continue
+		}
+		if curGroup >= 0 {
+			if m := reACPQuotaBucket.FindStringSubmatch(trim); len(m) >= 3 {
+				pct, err := strconv.ParseFloat(m[2], 64)
+				if err != nil {
+					continue
+				}
+				reset := ""
+				if len(m) >= 4 {
+					reset = strings.TrimSpace(m[3])
+				}
+				out.Groups[curGroup].Buckets = append(out.Groups[curGroup].Buckets, quotaBucket{
+					Name:              strings.TrimSpace(m[1]),
+					RemainingFraction: pct / 100.0,
+					ResetTime:         reset,
+				})
+			}
+		}
+	}
+	if len(out.Groups) == 0 {
+		return nil, fmt.Errorf("no quota groups in ACP usage response")
+	}
+	return out, nil
+}
 
 func agyBinaryFromAgentCmd(agentCmd string) string {
 	fields := strings.Fields(agentCmd)
@@ -171,7 +241,22 @@ func parseTabUsageFallback(resp string) *quotaData {
 }
 
 func fetchUsageCmd(agentCmd string) tea.Cmd {
+	return fetchUsageWithClientCmd(nil, "", agentCmd)
+}
+
+func fetchUsageWithClientCmd(c *acp.Client, cwd, agentCmd string) tea.Cmd {
 	return func() tea.Msg {
+		if c != nil {
+			acpCtx, acpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			data, err := fetchACPUsageFn(acpCtx, c, cwd)
+			acpCancel()
+			if err == nil && data != nil && len(data.Groups) > 0 {
+				return usageFetchMsg{
+					data:      data,
+					fetchedAt: usageNow(),
+				}
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		data, err := fetchUsageFn(ctx, agentCmd)
@@ -183,6 +268,14 @@ func fetchUsageCmd(agentCmd string) tea.Cmd {
 	}
 }
 
+func (m *model) prefetchUsage() tea.Cmd {
+	if m.c == nil || m.usageModal.data != nil || m.usageModal.loading || m.usageModal.refreshing {
+		return nil
+	}
+	m.usageModal.loading = true
+	return fetchUsageWithClientCmd(m.c, m.cwd, m.agentCmd)
+}
+
 func (m *model) openUsageModal(tab usageTab) tea.Cmd {
 	m.closeModals()
 	m.usageModal.open = true
@@ -190,13 +283,17 @@ func (m *model) openUsageModal(tab usageTab) tea.Cmd {
 	m.usageModal.scroll = 0
 
 	if tab == usageTabQuota {
+		// If recently warmed, render immediately without triggering a redundant fetch.
+		if m.usageModal.data != nil && !m.usageModal.fetchedAt.IsZero() && usageNow().Sub(m.usageModal.fetchedAt) < usageFreshTTL {
+			return nil
+		}
 		return m.refreshUsageQuota()
 	}
 	// If opened on Context tab without cached quota yet, warm quota silently so
 	// switching to Usage via Tab is instant.
 	if m.usageModal.data == nil && !m.usageModal.loading && !m.usageModal.refreshing {
 		m.usageModal.loading = true
-		return fetchUsageCmd(m.agentCmd)
+		return fetchUsageWithClientCmd(m.c, m.cwd, m.agentCmd)
 	}
 	return nil
 }
@@ -211,7 +308,7 @@ func (m *model) refreshUsageQuota() tea.Cmd {
 		m.usageModal.refreshing = true
 	}
 	m.usageModal.err = ""
-	return tea.Batch(tick(), fetchUsageCmd(m.agentCmd))
+	return tea.Batch(tick(), fetchUsageWithClientCmd(m.c, m.cwd, m.agentCmd))
 }
 
 func (m *model) applyUsageFetchMsg(msg usageFetchMsg) {
@@ -334,13 +431,28 @@ func contextBarStyle(usedFrac float64) lipgloss.Style {
 	}
 }
 
+func parseResetTime(raw string, loc *time.Location) (time.Time, bool) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	for _, layout := range []string{"2006-01-02 15:04 MST", "2006-01-02 15:04"} {
+		if t, err := time.ParseInLocation(layout, raw, loc); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func formatResetTime(raw string, now time.Time) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	t, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
+	t, ok := parseResetTime(raw, now.Location())
+	if !ok {
 		return raw
 	}
 	rem := t.Sub(now)

@@ -317,6 +317,9 @@ func (m *model) composerPrefixRows() int {
 	if bs := m.bgStripView(outerPad, cardW); len(bs) > 0 {
 		rows += len(bs)
 	}
+	if btws := m.btwStripView(outerPad, cardW); len(btws) > 0 {
+		rows += len(btws)
+	}
 	if qs := m.queueStripView(outerPad, cardW); len(qs) > 0 {
 		rows += len(qs)
 	}
@@ -345,6 +348,27 @@ func (m *model) bgStripRow() (int, bool) {
 	return y, true
 }
 
+// btwStripRow returns the screen Y row of the minimized /btw strip if visible.
+func (m *model) btwStripRow() (int, bool) {
+	if m.btw.open || !m.btw.hasActivity() {
+		return 0, false
+	}
+	outerPad, cardW, _ := m.composerGeometry()
+	y := m.headerHeight() + m.bodyHeight() + 1 // blank breathing row above composer
+	if pal := m.paletteView(outerPad, cardW); len(pal) > 0 {
+		y += len(pal)
+	} else if men := m.mentionView(outerPad, cardW); len(men) > 0 {
+		y += len(men)
+	}
+	if ps := m.planStripView(outerPad, cardW); len(ps) > 0 {
+		y += len(ps)
+	}
+	if bs := m.bgStripView(outerPad, cardW); len(bs) > 0 {
+		y += len(bs)
+	}
+	return y, true
+}
+
 // queueStripRow returns the screen Y row of the queued-prompt strip if visible.
 func (m *model) queueStripRow() (int, bool) {
 	if len(m.queue) == 0 {
@@ -362,6 +386,9 @@ func (m *model) queueStripRow() (int, bool) {
 	}
 	if bs := m.bgStripView(outerPad, cardW); len(bs) > 0 {
 		y += len(bs)
+	}
+	if btws := m.btwStripView(outerPad, cardW); len(btws) > 0 {
+		y += len(btws)
 	}
 	return y, true
 }
@@ -487,6 +514,9 @@ func (m *model) handleMouseClick(msg tea.MouseClickMsg) tea.Cmd {
 	if msg.Button == tea.MouseLeft {
 		if bRow, ok := m.bgStripRow(); ok && msg.Y == bRow {
 			return m.openTasksModal()
+		}
+		if btwRow, ok := m.btwStripRow(); ok && msg.Y == btwRow {
+			return m.handleBtwCommand("")
 		}
 		if qRow, ok := m.queueStripRow(); ok && msg.Y == qRow {
 			return m.forceSendQueue()

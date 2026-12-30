@@ -94,6 +94,68 @@ func TestParseAgyUsageOutputAndFallback(t *testing.T) {
 	}
 }
 
+func TestParseACPUsageMarkdownAndLocalResetTime(t *testing.T) {
+	md := `### Session
+- Context: 0 / 1048576 tokens (0%)
+- Total tokens: 0
+
+### Quota
+- **Gemini Models**
+  - Weekly Limit Remaining: 83% (resets 2026-12-31 07:18 EST)
+  - Five Hour Limit Remaining: 85% (resets 2026-12-29 23:41 EST)
+- **Claude and GPT models**
+  - Weekly Limit Remaining: 100%
+  - Five Hour Limit Remaining: 100%
+`
+	data, err := parseACPUsageMarkdown(md)
+	if err != nil {
+		t.Fatalf("parseACPUsageMarkdown error: %v", err)
+	}
+	if len(data.Groups) != 2 {
+		t.Fatalf("got %d groups, want 2", len(data.Groups))
+	}
+	if data.Groups[0].Name != "Gemini Models" || len(data.Groups[0].Buckets) != 2 {
+		t.Fatalf("unexpected group 0: %+v", data.Groups[0])
+	}
+	b0 := data.Groups[0].Buckets[0]
+	if b0.Name != "Weekly Limit Remaining" || b0.RemainingFraction != 0.83 || b0.ResetTime != "2026-12-31 07:18 EST" {
+		t.Fatalf("unexpected bucket 0: %+v", b0)
+	}
+	if data.Groups[1].Name != "Claude and GPT models" || data.Groups[1].Buckets[0].RemainingFraction != 1 {
+		t.Fatalf("unexpected group 1: %+v", data.Groups[1])
+	}
+
+	est := time.FixedZone("EST", -5*3600)
+	now := time.Date(2026, 12, 29, 22, 40, 0, 0, est)
+	formatted := formatResetTime("2026-12-29 23:41 EST", now)
+	if !strings.HasPrefix(formatted, "resets in 1h 1m") {
+		t.Fatalf("unexpected formatted reset time %q", formatted)
+	}
+}
+
+func TestUsageModalUsesFreshCacheWithoutRefetching(t *testing.T) {
+	origNow := usageNow
+	fixedNow := time.Date(2026, 12, 29, 22, 40, 0, 0, time.UTC)
+	usageNow = func() time.Time { return fixedNow }
+	t.Cleanup(func() { usageNow = origNow })
+
+	data, err := parseAgyUsageOutput([]byte(sampleAgyUsageJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newModelWithConfigs()
+	m.usageModal.data = data
+	m.usageModal.fetchedAt = fixedNow.Add(-3 * time.Second)
+
+	// Opening /usage within usageFreshTTL should render instantly without spawning a fetch.
+	if cmd := m.openUsageModal(usageTabQuota); cmd != nil {
+		t.Fatalf("expected nil cmd when quota cache is fresh, got non-nil cmd")
+	}
+	if m.usageModal.loading || m.usageModal.refreshing {
+		t.Fatalf("expected no spinner when quota cache is fresh")
+	}
+}
+
 func TestRenderProgressBarVisualStates(t *testing.T) {
 	// 0% -> all empty track glyphs
 	bar0 := ansi.Strip(renderProgressBar(0, 20, stPanelRed))

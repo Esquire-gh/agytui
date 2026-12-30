@@ -223,6 +223,7 @@ func (m *model) clearResumeCmd() tea.Cmd {
 }
 
 func (m *model) quitCmd() tea.Cmd {
+	m.closeBtwSession()
 	if clr := m.clearResumeCmd(); clr != nil {
 		return tea.Sequence(clr, tea.Quit)
 	}

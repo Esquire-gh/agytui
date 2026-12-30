@@ -93,8 +93,9 @@ func (b *block) hasBody() bool {
 // ---------- markdown ----------
 
 var (
-	rendCache = map[int]*glamour.TermRenderer{}
-	linkRe    = regexp.MustCompile(`\[([^\]]+)\]\(([^)\s]+)\)`)
+	rendCache      = map[int]*glamour.TermRenderer{}
+	panelRendCache = map[int]*glamour.TermRenderer{}
+	linkRe         = regexp.MustCompile(`\[([^\]]+)\]\(([^)\s]+)\)`)
 )
 
 func strPtr(s string) *string { return &s }
@@ -310,6 +311,44 @@ func markdown(s string, width int) string {
 			return ansi.Wordwrap(s, width, " ")
 		}
 		rendCache[width] = r
+	}
+	out, err := r.Render(simplifyLinks(s))
+	if err != nil {
+		return ansi.Wordwrap(s, width, " ")
+	}
+	return trimBlankLines(out)
+}
+
+// opencodePanelMarkdownStyle adapts the Night Owl markdown theme for #0B253A
+// panel surfaces (like the docked /btw drawer): zero document margin, raised
+// #122E47 inline-code chips so they stay visible against the panel, and deep
+// #011627 sunken code blocks.
+func opencodePanelMarkdownStyle() glamouransi.StyleConfig {
+	st := opencodeMarkdownStyle()
+	st.Document.Margin = uintPtr(0)
+	st.Code.BackgroundColor = strPtr("#122e47")
+	st.CodeBlock.Margin = uintPtr(1)
+	if st.CodeBlock.Chroma != nil {
+		st.CodeBlock.Chroma.Background = glamouransi.StylePrimitive{BackgroundColor: strPtr("#011627")}
+	}
+	return st
+}
+
+func markdownOnPanel(s string, width int) string {
+	if width < 8 {
+		width = 8
+	}
+	r, ok := panelRendCache[width]
+	if !ok {
+		var err error
+		r, err = glamour.NewTermRenderer(
+			glamour.WithStyles(opencodePanelMarkdownStyle()),
+			glamour.WithWordWrap(width),
+		)
+		if err != nil {
+			return ansi.Wordwrap(s, width, " ")
+		}
+		panelRendCache[width] = r
 	}
 	out, err := r.Render(simplifyLinks(s))
 	if err != nil {

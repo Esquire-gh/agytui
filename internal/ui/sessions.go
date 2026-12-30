@@ -507,6 +507,9 @@ func (m *model) finishAttach() {
 	m.queue = nil
 	m.forceSendQueued = false
 	m.attachments = nil
+	if m.btw.parentID != "" && m.btw.parentID != res.SessionID {
+		m.closeBtwSession()
+	}
 	m.bgTasks = nil
 	m.subRoles = nil
 	for _, u := range m.replay {

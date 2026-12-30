@@ -27,6 +27,7 @@ var helpSections = []helpSection{
 	{
 		title: "Built-in Commands",
 		entries: []helpEntry{
+			{"/btw [question]", "side question with follow-ups (works while main chat is busy)"},
 			{"/usage", "account quota progress bars & session token usage"},
 			{"/context", "context window progress bar & session metadata"},
 			{"/tasks", "live subagents & background shells"},

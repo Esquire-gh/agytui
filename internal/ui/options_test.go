@@ -147,6 +147,44 @@ func TestOptionPickerModeShowsDescriptionAndClickSelects(t *testing.T) {
 	}
 }
 
+func TestConfigCommandsWorkMidTurnWhileBusy(t *testing.T) {
+	m := newModelWithConfigs()
+	m.busy = true
+
+	// 1. /effort without args opens the thinking-level picker while busy.
+	if handled, _ := m.slash("/effort"); !handled {
+		t.Fatal("/effort was not handled while busy")
+	}
+	if !m.optPick.open || m.optPick.id != "thought_level" {
+		t.Fatalf("expected /effort picker open while busy, got open=%v id=%q", m.optPick.open, m.optPick.id)
+	}
+	m.closeModals()
+
+	// 2. /effort low dispatches session/set_config_option immediately while busy.
+	handled, cmd := m.slash("/effort low")
+	if !handled || cmd == nil {
+		t.Fatalf("expected /effort low to dispatch setConfig while busy, handled=%v cmd=%v", handled, cmd)
+	}
+	if strings.Contains(m.toast, "wait for the current turn") {
+		t.Fatalf("/effort low should not be blocked while busy, toast=%q", m.toast)
+	}
+
+	// 3. /model and /mode also open pickers mid-turn.
+	if handled, _ := m.slash("/model"); !handled || !m.optPick.open || m.optPick.id != "model" {
+		t.Fatalf("expected /model picker open while busy, got handled=%v open=%v id=%q", handled, m.optPick.open, m.optPick.id)
+	}
+	m.closeModals()
+	if handled, _ := m.slash("/mode"); !handled || !m.optPick.open || m.optPick.id != "mode" {
+		t.Fatalf("expected /mode picker open while busy, got handled=%v open=%v id=%q", handled, m.optPick.open, m.optPick.id)
+	}
+	m.closeModals()
+
+	// 4. Session-switching commands like /resume still wait until idle.
+	if handled, _ := m.slash("/resume"); !handled || !strings.Contains(m.toast, "wait for the current turn") {
+		t.Fatalf("expected /resume to stay blocked while busy, handled=%v toast=%q", handled, m.toast)
+	}
+}
+
 func TestNightOwlPaletteAndComposerBreathingRow(t *testing.T) {
 	m := newModelWithConfigs()
 	v := m.View()

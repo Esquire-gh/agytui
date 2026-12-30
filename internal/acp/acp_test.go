@@ -390,3 +390,90 @@ func TestUpdateHelpersAndTurnUsage(t *testing.T) {
 		t.Fatalf("expected OutputText %q, got %q", "package main\n", got)
 	}
 }
+
+func TestFetchUsageEphemeralSessionIsolation(t *testing.T) {
+	var leaked []Update
+	var leakMu sync.Mutex
+	h := newHarness(Handlers{
+		Update: func(u Update) {
+			leakMu.Lock()
+			leaked = append(leaked, u)
+			leakMu.Unlock()
+		},
+	})
+	defer h.cleanup()
+
+	closed := make(chan string, 1)
+	go func() {
+		// 1. session/new
+		req1 := h.recv(t)
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(req1.ID),
+			"result":  map[string]any{"sessionId": "util-sess-1"},
+		})
+		// 2. session/prompt "/usage"
+		req2 := h.recv(t)
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": "util-sess-1",
+				"update":    map[string]any{"sessionUpdate": "usage_update", "used": 0, "size": 1048576},
+			},
+		})
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": "util-sess-1",
+				"update": map[string]any{
+					"sessionUpdate": "agent_message_chunk",
+					"content":       map[string]any{"type": "text", "text": "### Quota\n- **Gemini Models**\n  - Weekly Limit Remaining: 83%\n"},
+				},
+			},
+		})
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      json.RawMessage(req2.ID),
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+		// 3. session/close
+		req3 := h.recv(t)
+		if req3.Method == "session/close" {
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(req3.Params, &p)
+			closed <- p.SessionID
+			h.send(t, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      json.RawMessage(req3.ID),
+				"result":  map[string]any{},
+			})
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	got, err := h.client.FetchUsage(ctx, "/repo")
+	if err != nil {
+		t.Fatalf("FetchUsage failed: %v", err)
+	}
+	if !strings.Contains(got, "Weekly Limit Remaining: 83%") {
+		t.Fatalf("unexpected FetchUsage output: %q", got)
+	}
+	select {
+	case sid := <-closed:
+		if sid != "util-sess-1" {
+			t.Fatalf("expected session/close for util-sess-1, got %q", sid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ephemeral session/close")
+	}
+	leakMu.Lock()
+	defer leakMu.Unlock()
+	if len(leaked) != 0 {
+		t.Fatalf("ephemeral /usage updates leaked to main handler: %+v", leaked)
+	}
+}

@@ -410,6 +410,9 @@ type Client struct {
 	permsMu sync.Mutex
 	perms   map[int64]chan string
 
+	capMu    sync.Mutex
+	captures map[string]*strings.Builder
+
 	terms *termManager
 	h     Handlers
 
@@ -438,12 +441,13 @@ func Start(ctx context.Context, argv []string, h Handlers) (*Client, error) {
 		return nil, fmt.Errorf("acp: start %s: %w", argv[0], err)
 	}
 	c := &Client{
-		cmd:     cmd,
-		stdin:   stdin,
-		pending: make(map[int64]chan *envelope),
-		perms:   make(map[int64]chan string),
-		terms:   newTermManager(),
-		h:       h,
+		cmd:      cmd,
+		stdin:    stdin,
+		pending:  make(map[int64]chan *envelope),
+		perms:    make(map[int64]chan string),
+		captures: make(map[string]*strings.Builder),
+		terms:    newTermManager(),
+		h:        h,
 	}
 	go c.readLoop(stdout)
 	go c.drainStderr(stderr)
@@ -482,11 +486,12 @@ func (c *Client) readLoop(r io.Reader) {
 // pair (used by unit tests to drive the full JSON-RPC loop in-process).
 func newStreamClient(r io.Reader, w io.WriteCloser, h Handlers) *Client {
 	c := &Client{
-		stdin:   w,
-		pending: make(map[int64]chan *envelope),
-		perms:   make(map[int64]chan string),
-		terms:   newTermManager(),
-		h:       h,
+		stdin:    w,
+		pending:  make(map[int64]chan *envelope),
+		perms:    make(map[int64]chan string),
+		captures: make(map[string]*strings.Builder),
+		terms:    newTermManager(),
+		h:        h,
 	}
 	go c.readLoop(r)
 	return c
@@ -546,6 +551,17 @@ func (c *Client) dispatch(line []byte) {
 			return
 		}
 		p.Update.SessionID = p.SessionID
+		if p.SessionID != "" {
+			c.capMu.Lock()
+			buf, captured := c.captures[p.SessionID]
+			if captured && p.Update.SessionUpdate == "agent_message_chunk" {
+				buf.WriteString(p.Update.Text())
+			}
+			c.capMu.Unlock()
+			if captured {
+				return
+			}
+		}
 		if c.h.Update != nil {
 			c.h.Update(p.Update)
 		}
@@ -688,6 +704,52 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) {
 		return
 	}
 	_ = c.Call(ctx, "session/close", map[string]any{"sessionId": sessionID}, nil)
+}
+
+// FetchUsage queries the live ACP server's built-in `/usage` slash command on
+// a short-lived ephemeral session so it completes in ~100ms without cold-starting
+// a separate `agy` process or touching the active conversation's transcript.
+func (c *Client) FetchUsage(ctx context.Context, cwd string) (string, error) {
+	if c == nil {
+		return "", errors.New("acp: nil client")
+	}
+	var sess SessionResult
+	if err := c.Call(ctx, "session/new", map[string]any{
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	}, &sess); err != nil {
+		return "", err
+	}
+	if sess.SessionID == "" {
+		return "", errors.New("acp: ephemeral session/new returned empty sessionId")
+	}
+	sid := sess.SessionID
+	buf := &strings.Builder{}
+	c.capMu.Lock()
+	c.captures[sid] = buf
+	c.capMu.Unlock()
+
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		c.CloseSession(closeCtx, sid)
+		cancel()
+		c.capMu.Lock()
+		delete(c.captures, sid)
+		c.capMu.Unlock()
+	}()
+
+	var res PromptResult
+	if err := c.Call(ctx, "session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    []map[string]any{{"type": "text", "text": "/usage"}},
+	}, &res); err != nil {
+		return "", err
+	}
+
+	c.capMu.Lock()
+	out := buf.String()
+	c.capMu.Unlock()
+	return out, nil
 }
 
 func (c *Client) reply(id json.RawMessage, result any) {

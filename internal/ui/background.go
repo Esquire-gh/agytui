@@ -85,23 +85,94 @@ func scanBackgroundCmd(sessionID string, roleHints []string) tea.Cmd {
 }
 
 var (
-	reBgTaskID   = regexp.MustCompile(`Tool is running as a background task with task id:\s*([^\s\r\n]+)`)
-	reBgTaskDesc = regexp.MustCompile(`Task Description:\s*([^\r\n]+)`)
-	reBgTaskLog  = regexp.MustCompile(`Task logs are available at:\s*([^\s\r\n]+)`)
-	reTaskCancel = regexp.MustCompile(`Task "([^"]+)" cancell?ed\.`)
-	reSysSender  = regexp.MustCompile(`sender=([^\s\r\n]+)`)
-	reSubConvID  = regexp.MustCompile(`"conversationId"\s*:\s*"([^"]+)"`)
-	reSubLogURI  = regexp.MustCompile(`"logAbsoluteUri"\s*:\s*"([^"]+)"`)
-	reTimerDur   = regexp.MustCompile(`^Timer:\s*([0-9a-z.]+)\b`)
+	reBgTaskID       = regexp.MustCompile(`Tool is running as a background task with task id:\s*([^\s\r\n]+)`)
+	reBgTaskDesc     = regexp.MustCompile(`Task Description:\s*([^\r\n]+)`)
+	reBgTaskLog      = regexp.MustCompile(`Task logs are available at:\s*([^\s\r\n]+)`)
+	reTaskCancel     = regexp.MustCompile(`Task "([^"]+)" cancell?ed\.`)
+	reSysSender      = regexp.MustCompile(`sender=([^\s\r\n]+)`)
+	reSubConvID      = regexp.MustCompile(`"conversationId"\s*:\s*"([^"]+)"`)
+	reSubLogURI      = regexp.MustCompile(`"logAbsoluteUri"\s*:\s*"([^"]+)"`)
+	reSubKilled      = regexp.MustCompile(`Successfully killed\s+(\d+)\s+subagent\(s\)`)
+	reSubKilledRoles = regexp.MustCompile(`Killed roles:\s*([^\r\n]+)`)
+	reSubActiveList  = regexp.MustCompile(`You have\s+(\d+)\s+active subagent\(s\):`)
+	reTimerDur       = regexp.MustCompile(`^Timer:\s*([0-9a-z.]+)\b`)
 )
 
+type transcriptToolCall struct {
+	Name string                     `json:"name"`
+	Args map[string]json.RawMessage `json:"args"`
+}
+
 type transcriptStep struct {
-	StepIndex int    `json:"step_index"`
-	Source    string `json:"source"`
-	Type      string `json:"type"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at"`
-	Content   string `json:"content"`
+	StepIndex int                  `json:"step_index"`
+	Source    string               `json:"source"`
+	Type      string               `json:"type"`
+	Status    string               `json:"status"`
+	CreatedAt string               `json:"created_at"`
+	Content   string               `json:"content"`
+	ToolCalls []transcriptToolCall `json:"tool_calls"`
+}
+
+type subagentListEntry struct {
+	Role           string `json:"role"`
+	Type           string `json:"type"`
+	ConversationID string `json:"conversationId"`
+	Transcript     string `json:"transcript"`
+	State          string `json:"state"`
+}
+
+// decodeArgString unwraps a transcript tool_call argument value, which
+// Antigravity encodes as a JSON string wrapping a JSON literal (e.g. `"\"kill\""`).
+func decodeArgString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	var inner string
+	if err := json.Unmarshal([]byte(s), &inner); err == nil {
+		return inner
+	}
+	return s
+}
+
+func decodeArgStringSlice(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var direct []string
+	if err := json.Unmarshal(raw, &direct); err == nil {
+		return direct
+	}
+	var wrapped string
+	if err := json.Unmarshal(raw, &wrapped); err == nil {
+		var inner []string
+		if err := json.Unmarshal([]byte(wrapped), &inner); err == nil {
+			return inner
+		}
+	}
+	return nil
+}
+
+// stripStepTimestamps removes Antigravity's leading "Created At: ..." and
+// "Completed At: ..." metadata lines from a GENERIC tool result so real tool
+// outputs can be matched at the start of their body without false positives
+// from file reads or shell stdout that happen to print transcript text.
+func stripStepTimestamps(c string) string {
+	s := c
+	for {
+		trimmed := strings.TrimLeft(s, " \t\r\n")
+		if strings.HasPrefix(trimmed, "Created At:") || strings.HasPrefix(trimmed, "Completed At:") {
+			if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
+				s = trimmed[idx+1:]
+				continue
+			}
+			return ""
+		}
+		return trimmed
+	}
 }
 
 // parseTranscriptBackground reads an Antigravity session transcript.jsonl and
@@ -116,6 +187,9 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 	var order []string
 	byID := map[string]*bgTask{}
 	subIdx := 0
+	var transcriptRoles []string
+	var pendingKillIDs []string
+	pendingKillAll := false
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -129,7 +203,11 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 			!bytes.Contains(raw, []byte("Created the following subagent")) &&
 			!bytes.Contains(raw, []byte("SYSTEM_MESSAGE")) &&
 			!bytes.Contains(raw, []byte("cancelled.")) &&
-			!bytes.Contains(raw, []byte("canceled.")) {
+			!bytes.Contains(raw, []byte("canceled.")) &&
+			!bytes.Contains(raw, []byte("manage_subagents")) &&
+			!bytes.Contains(raw, []byte("invoke_subagent")) &&
+			!bytes.Contains(raw, []byte("Successfully killed")) &&
+			!bytes.Contains(raw, []byte("active subagent(s):")) {
 			continue
 		}
 		var step transcriptStep
@@ -137,103 +215,40 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 			continue
 		}
 		ts, _ := time.Parse(time.RFC3339, step.CreatedAt)
+
+		// 0. Planner tool calls: capture subagent roles and pending manage_subagents kills.
+		// Never parse prose in PLANNER_RESPONSE content as tool outputs.
+		if len(step.ToolCalls) > 0 || step.Type == "PLANNER_RESPONSE" {
+			for _, tc := range step.ToolCalls {
+				switch strings.ToLower(tc.Name) {
+				case "invoke_subagent":
+					role := strings.TrimSpace(decodeArgString(tc.Args["Role"]))
+					if role == "" {
+						role = strings.TrimSpace(decodeArgString(tc.Args["TypeName"]))
+					}
+					transcriptRoles = append(transcriptRoles, role)
+				case "manage_subagents":
+					act := strings.ToLower(strings.TrimSpace(decodeArgString(tc.Args["Action"])))
+					switch act {
+					case "kill_all":
+						pendingKillAll = true
+					case "kill":
+						pendingKillIDs = append(pendingKillIDs, decodeArgStringSlice(tc.Args["ConversationIds"])...)
+					}
+				}
+			}
+			continue
+		}
+
 		c := step.Content
+		body := stripStepTimestamps(c)
 
-		// 1. Background shell / command task created
-		if m := reBgTaskID.FindStringSubmatch(c); len(m) == 2 {
-			id := strings.TrimSpace(m[1])
-			desc := ""
-			var timerDur time.Duration
-			if dm := reBgTaskDesc.FindStringSubmatch(c); len(dm) == 2 {
-				rawDesc := strings.TrimSpace(dm[1])
-				if tm := reTimerDur.FindStringSubmatch(rawDesc); len(tm) == 2 {
-					if d, err := time.ParseDuration(tm[1]); err == nil && d > 0 {
-						timerDur = d
-					}
-				}
-				desc = cleanBgCommand(rawDesc)
-			}
-			if desc == "" {
-				desc = shortTaskID(id)
-			}
-			logPath := ""
-			if lm := reBgTaskLog.FindStringSubmatch(c); len(lm) == 2 {
-				logPath = fileURIToPath(lm[1])
-			}
-			status := "running"
-			if step.Status != "" && !strings.EqualFold(step.Status, "RUNNING") {
-				status = "done"
-			}
-			if _, exists := byID[id]; !exists {
-				order = append(order, id)
-				byID[id] = &bgTask{
-					id:       id,
-					kind:     "shell",
-					label:    desc,
-					status:   status,
-					started:  ts,
-					logPath:  logPath,
-					timerDur: timerDur,
-				}
-			}
-			continue
-		}
-
-		// 2. Subagent spawned
-		if strings.Contains(c, "Created the following subagent:") {
-			if cm := reSubConvID.FindStringSubmatch(c); len(cm) == 2 {
-				id := strings.TrimSpace(cm[1])
-				logPath := ""
-				if lm := reSubLogURI.FindStringSubmatch(c); len(lm) == 2 {
-					logPath = fileURIToPath(lm[1])
-				}
-				label := ""
-				if subIdx < len(roleHints) && roleHints[subIdx] != "" {
-					label = roleHints[subIdx]
-				}
-				subIdx++
-				if label == "" {
-					label = "subagent " + shortID(id)
-				}
-				if _, exists := byID[id]; !exists {
-					order = append(order, id)
-					byID[id] = &bgTask{
-						id:      id,
-						kind:    "subagent",
-						label:   label,
-						status:  "running",
-						started: ts,
-						logPath: logPath,
-					}
-				}
-			}
-			continue
-		}
-
-		// 3. Explicit cancellation notice or empty manage_task(list) reconciliation
-		if cm := reTaskCancel.FindStringSubmatch(c); len(cm) == 2 {
-			if t := byID[strings.TrimSpace(cm[1])]; t != nil {
-				t.status = "cancelled"
-				if !ts.IsZero() {
-					t.ended = ts
-				}
-			}
-			continue
-		}
-		if strings.Contains(c, "No background tasks are currently running.") {
-			for _, t := range byID {
-				if t.kind == "shell" && t.status == "running" {
-					t.status = "done"
-					if !ts.IsZero() {
-						t.ended = ts
-					}
-				}
-			}
-			continue
-		}
-
-		// 4. SYSTEM_MESSAGE completion / progress / bulk-stop from system, subagent, or task
-		if step.Type == "SYSTEM_MESSAGE" || strings.Contains(c, "<SYSTEM_MESSAGE>") {
+		// 1. SYSTEM_MESSAGE completion / progress / bulk-stop MUST run before
+		// tool-result checks, because a finished shell's stdout preview inside
+		// a SYSTEM_MESSAGE may itself contain phrases like "Created the following subagent:".
+		if step.Type == "SYSTEM_MESSAGE" ||
+			strings.HasPrefix(body, "<SYSTEM_MESSAGE>") ||
+			strings.HasPrefix(body, "The following is a <SYSTEM_MESSAGE>") {
 			if strings.Contains(c, "All your subagents and background tasks have been stopped") {
 				for _, t := range byID {
 					if t.status == "running" {
@@ -271,6 +286,212 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 					}
 				}
 			}
+			continue
+		}
+
+		// 2. Background shell / command task created
+		if strings.HasPrefix(body, "Tool is running as a background task") {
+			if m := reBgTaskID.FindStringSubmatch(body); len(m) == 2 {
+				id := strings.TrimSpace(m[1])
+				desc := ""
+				var timerDur time.Duration
+				if dm := reBgTaskDesc.FindStringSubmatch(body); len(dm) == 2 {
+					rawDesc := strings.TrimSpace(dm[1])
+					if tm := reTimerDur.FindStringSubmatch(rawDesc); len(tm) == 2 {
+						if d, err := time.ParseDuration(tm[1]); err == nil && d > 0 {
+							timerDur = d
+						}
+					}
+					desc = cleanBgCommand(rawDesc)
+				}
+				if desc == "" {
+					desc = shortTaskID(id)
+				}
+				logPath := ""
+				if lm := reBgTaskLog.FindStringSubmatch(body); len(lm) == 2 {
+					logPath = fileURIToPath(lm[1])
+				}
+				status := "running"
+				if step.Status != "" && !strings.EqualFold(step.Status, "RUNNING") {
+					status = "done"
+				}
+				if _, exists := byID[id]; !exists {
+					order = append(order, id)
+					byID[id] = &bgTask{
+						id:       id,
+						kind:     "shell",
+						label:    desc,
+						status:   status,
+						started:  ts,
+						logPath:  logPath,
+						timerDur: timerDur,
+					}
+				}
+			}
+			continue
+		}
+
+		// 3. Subagent spawned
+		if strings.HasPrefix(body, "Created the following subagent:") {
+			if cm := reSubConvID.FindStringSubmatch(body); len(cm) == 2 {
+				id := strings.TrimSpace(cm[1])
+				logPath := ""
+				if lm := reSubLogURI.FindStringSubmatch(body); len(lm) == 2 {
+					logPath = fileURIToPath(lm[1])
+				}
+				label := ""
+				if subIdx < len(roleHints) && roleHints[subIdx] != "" {
+					label = roleHints[subIdx]
+				} else if subIdx < len(transcriptRoles) && transcriptRoles[subIdx] != "" {
+					label = transcriptRoles[subIdx]
+				}
+				subIdx++
+				if label == "" {
+					label = "subagent " + shortID(id)
+				}
+				if _, exists := byID[id]; !exists {
+					order = append(order, id)
+					byID[id] = &bgTask{
+						id:      id,
+						kind:    "subagent",
+						label:   label,
+						status:  "running",
+						started: ts,
+						logPath: logPath,
+					}
+				}
+			}
+			continue
+		}
+
+		// 4. Explicit cancellation notice or empty manage_task(list) reconciliation
+		if strings.HasPrefix(body, `Task "`) {
+			if cm := reTaskCancel.FindStringSubmatch(body); len(cm) == 2 {
+				if t := byID[strings.TrimSpace(cm[1])]; t != nil {
+					t.status = "cancelled"
+					if !ts.IsZero() {
+						t.ended = ts
+					}
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(body, "No background tasks are currently running.") {
+			for _, t := range byID {
+				if t.kind == "shell" && t.status == "running" {
+					t.status = "done"
+					if !ts.IsZero() {
+						t.ended = ts
+					}
+				}
+			}
+			continue
+		}
+
+		// 4b. manage_subagents kill / kill_all result
+		if strings.HasPrefix(body, "Successfully killed ") {
+			if km := reSubKilled.FindStringSubmatch(body); len(km) == 2 {
+				killedN := 0
+				_, _ = fmt.Sscanf(km[1], "%d", &killedN)
+				marked := 0
+				if pendingKillAll {
+					for _, t := range byID {
+						if t.kind == "subagent" && t.status == "running" {
+							t.status = "cancelled"
+							if !ts.IsZero() {
+								t.ended = ts
+							}
+							marked++
+						}
+					}
+					pendingKillAll = false
+					pendingKillIDs = nil
+				} else if len(pendingKillIDs) > 0 {
+					for _, id := range pendingKillIDs {
+						if t := byID[strings.TrimSpace(id)]; t != nil && t.kind == "subagent" && t.status == "running" {
+							t.status = "cancelled"
+							if !ts.IsZero() {
+								t.ended = ts
+							}
+							marked++
+						}
+					}
+					pendingKillIDs = nil
+				}
+				if rm := reSubKilledRoles.FindStringSubmatch(body); len(rm) == 2 {
+					for _, role := range strings.Split(rm[1], ",") {
+						role = strings.TrimSpace(role)
+						if role == "" {
+							continue
+						}
+						for _, t := range byID {
+							if t.kind == "subagent" && t.status == "running" && strings.EqualFold(t.label, role) {
+								t.status = "cancelled"
+								if !ts.IsZero() {
+									t.ended = ts
+								}
+								marked++
+							}
+						}
+					}
+				}
+				if killedN > 0 && marked < killedN {
+					var running []*bgTask
+					for _, t := range byID {
+						if t.kind == "subagent" && t.status == "running" {
+							running = append(running, t)
+						}
+					}
+					if len(running) <= killedN-marked {
+						for _, t := range running {
+							t.status = "cancelled"
+							if !ts.IsZero() {
+								t.ended = ts
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		// 4c. manage_subagents list result (authoritative snapshot of active subagents)
+		if strings.HasPrefix(body, "You have ") {
+			if lm := reSubActiveList.FindStringSubmatchIndex(body); len(lm) >= 2 {
+				after := body[lm[1]:]
+				activeIDs := map[string]bool{}
+				parsedList := false
+				if arrStart := strings.IndexByte(after, '['); arrStart >= 0 {
+					var entries []subagentListEntry
+					if err := json.Unmarshal([]byte(strings.TrimSpace(after[arrStart:])), &entries); err == nil {
+						parsedList = true
+						for _, e := range entries {
+							id := strings.TrimSpace(e.ConversationID)
+							if id == "" {
+								continue
+							}
+							st := strings.ToLower(strings.TrimSpace(e.State))
+							if st != "killed" && st != "done" && st != "cancelled" && st != "canceled" && st != "stopped" {
+								activeIDs[id] = true
+							}
+							if t := byID[id]; t != nil && e.Role != "" && strings.HasPrefix(t.label, "subagent ") {
+								t.label = e.Role
+							}
+						}
+					}
+				}
+				if parsedList {
+					for _, t := range byID {
+						if t.kind == "subagent" && t.status == "running" && !activeIDs[t.id] {
+							t.status = "done"
+							if !ts.IsZero() {
+								t.ended = ts
+							}
+						}
+					}
+				}
+			}
+			continue
 		}
 	}
 
@@ -279,10 +500,10 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 	for _, id := range order {
 		t := *byID[id]
 		if t.kind == "subagent" && t.status == "running" && t.logPath != "" {
-			steps, finished := inspectSubagentLog(t.logPath, parentSessionID)
+			steps, logStatus := inspectSubagentLog(t.logPath, parentSessionID)
 			t.steps = steps
-			if finished {
-				t.status = "done"
+			if logStatus != "" {
+				t.status = logStatus
 			}
 		}
 		// One-shot timers cancelled early via TimerCondition do not emit a
@@ -298,19 +519,34 @@ func parseTranscriptBackground(path, parentSessionID string, roleHints []string)
 	return out
 }
 
-func inspectSubagentLog(path, parentSessionID string) (steps int, finished bool) {
+func inspectSubagentLog(path, parentSessionID string) (steps int, status string) {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) == 0 {
-		return 0, false
+		return 0, ""
 	}
 	steps = bytes.Count(data, []byte{'\n'})
 	if steps == 0 && len(data) > 0 {
 		steps = 1
 	}
 	if parentSessionID != "" && bytes.Contains(data, []byte(`Message sent to "`+parentSessionID+`"`)) {
-		finished = true
+		return steps, "done"
 	}
-	return steps, finished
+	trimmed := bytes.TrimRight(data, "\r\n")
+	if len(trimmed) > 0 {
+		lastLine := trimmed
+		if idx := bytes.LastIndexByte(trimmed, '\n'); idx >= 0 {
+			lastLine = trimmed[idx+1:]
+		}
+		var last struct {
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(lastLine, &last) == nil {
+			if strings.EqualFold(last.Status, "CANCELED") || strings.EqualFold(last.Status, "CANCELLED") {
+				return steps, "cancelled"
+			}
+		}
+	}
+	return steps, ""
 }
 
 func fileURIToPath(raw string) string {

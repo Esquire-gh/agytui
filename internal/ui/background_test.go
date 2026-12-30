@@ -167,3 +167,100 @@ func TestParseTranscriptBackgroundSystemStopEmptyListAndExpiredTimer(t *testing.
 		t.Fatalf("task-72 canceled (US spelling) should be cancelled, got %+v", got)
 	}
 }
+
+func TestParseTranscriptBackgroundManageSubagentsKillListAndCanceledLog(t *testing.T) {
+	dir := t.TempDir()
+	parentID := "b6971072-08e5-429d-a88b-d48d1f6a95d7"
+	subKilledID := "24bec5da-767c-482b-9271-efa4b26deec8"
+	subGoneID := "44444444-4444-4444-4444-444444444444"
+	subCanceledLogID := "55555555-5555-5555-5555-555555555555"
+	subStillRunningID := "66666666-6666-6666-6666-666666666666"
+
+	// Subagent whose own transcript ended with status=CANCELED (without parent kill notice).
+	subCanceledLogDir := filepath.Join(dir, subCanceledLogID, ".system_generated", "logs")
+	if err := os.MkdirAll(subCanceledLogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subCanceledLog := filepath.Join(subCanceledLogDir, "transcript.jsonl")
+	if err := os.WriteFile(subCanceledLog, []byte("{\"step_index\":1,\"status\":\"DONE\"}\n{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"CANCELED\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parentLog := filepath.Join(dir, "transcript.jsonl")
+	lines := []string{
+		// 1. Subagent spawned (with Role captured from PLANNER_RESPONSE even if roleHints is nil), then killed via manage_subagents.
+		`{"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T02:14:40Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"CampusCore Harness Auditor\"","TypeName":"\"research\""}}]}`,
+		`{"step_index":8,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T02:14:45Z","content":"Created the following subagent:\n{\n  \"conversationId\":  \"` + subKilledID + `\"\n}"}`,
+		`{"step_index":75,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T02:18:12Z","tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill\"","ConversationIds":"[\"` + subKilledID + `\"]"}}]}`,
+		`{"step_index":76,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T02:18:18Z","content":"Successfully killed 1 subagent(s) and their descendants.\nKilled roles: CampusCore Harness Auditor"}`,
+
+		// 2. Two subagents spawned; manage_subagents(list) reports only subStillRunningID active (with its role).
+		`{"step_index":80,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T02:20:00Z","content":"Created the following subagent:\n{\n  \"conversationId\": \"` + subGoneID + `\"\n}"}`,
+		`{"step_index":81,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T02:20:05Z","content":"Created the following subagent:\n{\n  \"conversationId\": \"` + subStillRunningID + `\"\n}"}`,
+		`{"step_index":82,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T02:21:00Z","content":"You have 1 active subagent(s):\n[{\"role\":\"Live Worker\",\"type\":\"self\",\"conversationId\":\"` + subStillRunningID + `\",\"state\":\"running\"}]"}`,
+
+		// 3. Subagent spawned later whose own transcript ends in CANCELED.
+		`{"step_index":85,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T02:22:00Z","content":"Created the following subagent:\n{\n  \"conversationId\": \"` + subCanceledLogID + `\",\n  \"logAbsoluteUri\": \"file://` + subCanceledLog + `\"\n}"}`,
+	}
+	if err := os.WriteFile(parentLog, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tasks := parseTranscriptBackground(parentLog, parentID, nil)
+	byID := map[string]bgTask{}
+	for _, tk := range tasks {
+		byID[tk.id] = tk
+	}
+
+	if got := byID[subKilledID]; got.status != "cancelled" || got.label != "CampusCore Harness Auditor" || got.ended.IsZero() {
+		t.Fatalf("killed subagent should be cancelled with role & ended timestamp, got %+v", got)
+	}
+	if got := byID[subGoneID]; got.status != "done" || got.ended.IsZero() {
+		t.Fatalf("subagent absent from manage_subagents(list) should be marked done, got %+v", got)
+	}
+	if got := byID[subStillRunningID]; got.status != "running" || got.label != "Live Worker" {
+		t.Fatalf("active subagent from list should stay running and backfill role, got %+v", got)
+	}
+	if got := byID[subCanceledLogID]; got.status != "cancelled" || got.steps != 2 {
+		t.Fatalf("subagent with CANCELED last log step should be cancelled, got %+v", got)
+	}
+
+	// Empty list (`You have 0 active subagent(s):\n[]`) clears any remaining running subagents.
+	lines = append(lines, `{"step_index":90,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T02:25:00Z","content":"You have 0 active subagent(s):\n[]"}`)
+	if err := os.WriteFile(parentLog, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tasks = parseTranscriptBackground(parentLog, parentID, nil)
+	for _, tk := range tasks {
+		if tk.status == "running" {
+			t.Fatalf("expected 0 running subagents after empty list, found %+v", tk)
+		}
+	}
+}
+
+func TestParseTranscriptBackgroundSystemMessagePreviewAndFileReadSafety(t *testing.T) {
+	dir := t.TempDir()
+	parentID := "5a65edec-eefd-40e1-947c-06a27ab24dae"
+	parentLog := filepath.Join(dir, "transcript.jsonl")
+
+	lines := []string{
+		// Background shell started (with Created At header like real Antigravity transcripts).
+		`{"step_index":9,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-30T03:41:03Z","content":"Created At: 2026-12-29T22:41:03-05:00\nTool is running as a background task with task id: ` + parentID + `/task-9\nTask Description: inspect other transcript"}`,
+		// Completion SYSTEM_MESSAGE whose stdout preview contains "Created the following subagent:" from another session.
+		// Must STILL mark task-9 done instead of short-circuiting in the subagent spawn handler!
+		`{"step_index":14,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-30T03:41:14Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T03:41:14Z sender=` + parentID + `/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task id \"` + parentID + `/task-9\" finished with result:\nCommand output:\nCreated the following subagent:\n{\"conversationId\":\"99999999-9999-9999-9999-999999999999\"}"}`,
+		// read_file output containing test fixture strings must NOT spawn ghost tasks or subagents.
+		`{"step_index":18,"type":"GENERIC","status":"DONE","created_at":"2026-12-30T03:41:46Z","content":"Created At: 2026-12-29T22:41:46-05:00\nCompleted At: 2026-12-29T22:41:47-05:00\nShowing lines 1-50 of 50\nTool is running as a background task with task id: fake/task-1\nCreated the following subagent:\n{\"conversationId\":\"88888888-8888-8888-8888-888888888888\"}"}`,
+	}
+	if err := os.WriteFile(parentLog, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tasks := parseTranscriptBackground(parentLog, parentID, nil)
+	if len(tasks) != 1 {
+		t.Fatalf("expected exactly 1 task (no ghosts from preview/read_file), got %+v", tasks)
+	}
+	if tasks[0].id != parentID+"/task-9" || tasks[0].status != "done" {
+		t.Fatalf("expected task-9 done, got %+v", tasks[0])
+	}
+}

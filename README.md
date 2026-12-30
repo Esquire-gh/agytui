@@ -20,9 +20,10 @@ A fast, keyboard- and mouse-friendly terminal UI for Antigravity, built as a ful
 - **Modern coding-agent workflows**:
   - **Image & screenshot paste**: press `ctrl+v` / `cmd+v` to attach a clipboard screenshot (macOS `pngpaste` or zero-dependency `osascript` + `sips`; Linux `wl-paste` / `xclip`), drag & drop image files into the terminal, or run `/image <path>`.
   - **Click, drag-select, copy, cut & paste** in both the chat transcript (drag auto-copies with a transient footer toast; double-click word; triple-click line; right-click copy/paste) and the multiline input box (click places cursor, drag selects, `cmd/ctrl+c` copies selection, `cmd/ctrl+x` cuts, `cmd/ctrl+v` pastes).
+  - **Side questions with follow-ups (`/btw`)**: fork the current conversation into a docked bottom drawer that runs concurrently alongside an active turn without polluting the main transcript; ask multi-turn follow-ups in the same fork, press `esc` anytime to return immediately to the main session (minimized to a clickable `✦ /btw` strip while running in the background), `ctrl+c` to stop `/btw`, `ctrl+n` for a fresh fork, or `ctrl+w` / `/btw close` to discard.
   - **Prompt queueing while busy**: press `enter` while the agent is working to queue follow-up prompts (including attached images); press `ctrl+enter` (or `/send`, or click the queue strip) to interrupt and force-send the next queued prompt immediately; press `↑` on an empty input to pop a queued prompt back to edit.
   - **Inline `@file` fuzzy picker**, **`!command` local shell** (runs locally without spending model quota), **prompt history (`↑`/`↓`)**, and **`$EDITOR` handoff (`ctrl+g` / `/editor`)**.
-  - **Interactive `/config` modal**: inspect and switch every ACP config option advertised by `agy acp` (model, thinking level, mode, etc.) plus display preferences and advertised capabilities.
+  - **Interactive `/config` modal & live mid-turn switching**: inspect and switch every ACP config option advertised by `agy acp` (`/effort`, `/model`, `/mode`, `/config`) even while a turn is running.
 - **Terminal workspace integration**:
   - **OSC 7501** Program Status Protocol (`app=antigravity`, `idle` / `working` / `blocked` / `done` / `error`, title, and reply preview) for Herdr, Solo, and compatible terminals.
   - **OSC 7577** Program Resume Protocol (signed with `OSC7577_TOKEN`, stripped from child environments) for automatic session recovery after terminal restarts.
@@ -67,15 +68,16 @@ agytui -agent "agy acp"              # override the ACP agent command
 
 | Command | Action |
 |---|---|
+| `/btw [question]` | Open docked side-question drawer forked from the main chat with multi-turn follow-ups (`/btw new`, `/btw close`; `esc` returns to main) |
 | `/resume [id]` | Fuzzy-search, open, or fork past sessions (`ctrl+f` fork, `ctrl+n` new, `tab` all folders) |
 | `/fork [id]` | Fork the current (or given) session |
 | `/config` | Open interactive configuration modal for all ACP options and display settings |
-| `/usage` | Open account quota modal with real progress bars & reset countdowns (`tab` switches to `/context`, `r` refreshes) |
+| `/usage` | Open account quota modal with real progress bars & reset countdowns via fast ACP `/usage` (`tab` switches to `/context`, `r` refreshes) |
 | `/context` | Open session context modal with context window progress bar & token breakdown (`tab` switches to `/usage`) |
 | `/tasks` | Open live background subagents & shells modal (`r` refreshes, or click the pinned `⚙` strip) |
-| `/model [name]` | Switch model |
-| `/mode [name]` | Switch approval mode (`default`, `accept-edits`, `auto`, `plan`) |
-| `/effort [level]` | Switch thinking level (`low`, `medium`, `high`, `xhigh`) |
+| `/model [name]` | Switch model (works mid-turn) |
+| `/mode [name]` | Switch approval mode (`default`, `accept-edits`, `auto`, `plan`; works mid-turn) |
+| `/effort [level]` | Switch thinking level (`low`, `medium`, `high`, `xhigh`; works mid-turn) |
 | `/send [prompt]` | Interrupt the current turn and force-send the next queued prompt (or `ctrl+enter`) |
 | `/image [path]` | Attach an image file or clipboard screenshot (`/image clear` to remove) |
 | `/thinking` | Toggle expanded thinking traces (`ctrl+t`) |
