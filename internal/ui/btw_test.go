@@ -279,3 +279,60 @@ func TestBtwModalFitsEveryWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestBtwEscapeRestoresMainInputFocusAndCursor(t *testing.T) {
+	m := newModelWithConfigs()
+	m.width, m.height = 100, 30
+	m.layout()
+
+	// 1. Opening /btw moves textarea focus from main to /btw and returns a blink cmd.
+	openCmd := m.submit("/btw")
+	if openCmd == nil {
+		t.Fatal("expected /btw open to return cursor blink cmd")
+	}
+	if !m.btw.open || !m.btw.input.Focused() || m.input.Focused() {
+		t.Fatalf("expected /btw focused and main blurred, open=%v btwFocus=%v mainFocus=%v",
+			m.btw.open, m.btw.input.Focused(), m.input.Focused())
+	}
+
+	// Simulate window blur/refocus while /btw is open (previously left main blurred).
+	m.Update(tea.BlurMsg{})
+	if m.input.Focused() || m.btw.input.Focused() {
+		t.Fatalf("expected both inputs blurred on tea.BlurMsg, main=%v btw=%v", m.input.Focused(), m.btw.input.Focused())
+	}
+	m.Update(tea.FocusMsg{})
+	if !m.btw.input.Focused() || m.input.Focused() {
+		t.Fatalf("expected only /btw focused on tea.FocusMsg while open, main=%v btw=%v", m.input.Focused(), m.btw.input.Focused())
+	}
+
+	// 2. Pressing Esc closes /btw, blurs /btw input, focuses main input,
+	// returns a cursor blink cmd, renders the visible accent cursor (#82AAFF -> 7;38;2;130;170;255),
+	// and accepts typed text immediately into the main composer.
+	_, escCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if escCmd == nil {
+		t.Fatal("expected Esc from /btw to return main cursor blink cmd")
+	}
+	if m.btw.open || m.btw.input.Focused() || !m.input.Focused() {
+		t.Fatalf("expected main focused and /btw blurred after Esc, open=%v btwFocus=%v mainFocus=%v",
+			m.btw.open, m.btw.input.Focused(), m.input.Focused())
+	}
+	if view := m.input.View(); !strings.Contains(view, "7;38;2;130;170;255") {
+		t.Fatalf("expected visible Night Owl accent virtual cursor on main input after Esc, got %q", view)
+	}
+	typeText(m, "back in main")
+	if got := m.input.Value(); got != "back in main" {
+		t.Fatalf("main input did not receive typing after Esc from /btw: got %q", got)
+	}
+
+	// 3. Ctrl+W and /hide inside /btw also restore main input focus and blink cmd.
+	m.input.Reset()
+	m.submit("/btw")
+	_, hideCmd := m.Update(tea.KeyPressMsg{Code: 'w', Mod: tea.ModCtrl})
+	if hideCmd == nil || m.btw.open || m.btw.input.Focused() || !m.input.Focused() {
+		t.Fatalf("expected Ctrl+W to restore main focus and blink cmd, open=%v btwFocus=%v mainFocus=%v cmd=%v",
+			m.btw.open, m.btw.input.Focused(), m.input.Focused(), hideCmd != nil)
+	}
+	if view := m.input.View(); !strings.Contains(view, "7;38;2;130;170;255") {
+		t.Fatalf("expected visible accent cursor on main input after Ctrl+W, got %q", view)
+	}
+}

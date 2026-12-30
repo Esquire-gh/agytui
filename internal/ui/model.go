@@ -842,6 +842,7 @@ func (m *model) closeModals() {
 	m.tasksModal.open = false
 	m.helpModal.open = false
 	m.btw.open = false
+	m.btw.input.Blur()
 }
 
 func (m *model) hasModalOpen() bool {
@@ -1029,12 +1030,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case editorDoneMsg:
 		if msg.err != nil {
 			m.notice("editor error: " + msg.err.Error())
-			return m, nil
+			return m, m.input.Focus()
 		}
 		m.input.SetValue(msg.text)
 		m.input.MoveToEnd()
 		m.updateCompletions()
-		return m, nil
+		return m, m.input.Focus()
 
 	case tickMsg:
 		if m.busy || m.attaching != "" || m.pick.loading || m.hasActiveShell() || m.hasActiveBackground() ||
@@ -1266,7 +1267,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.inFlight = map[int]queuedPrompt{}
 		m.closeBtwSession()
 		m.notice("started a new session " + shortID(m.sessionID))
-		return m, tea.Batch(m.prefetchSessions("cwd"), m.reportStatus("idle", "", ""), m.reportResumeCmd())
+		return m, tea.Batch(m.input.Focus(), m.prefetchSessions("cwd"), m.reportStatus("idle", "", ""), m.reportResumeCmd())
 
 	case sessionsMsg:
 		return m, m.applySessionsMsg(msg)
@@ -1292,7 +1293,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.finishAttach()
-		return m, tea.Batch(m.reportStatus("idle", "", ""), m.reportResumeCmd(), scanBackgroundCmd(m.sessionID, m.subRoles))
+		return m, tea.Batch(m.input.Focus(), m.reportStatus("idle", "", ""), m.reportResumeCmd(), scanBackgroundCmd(m.sessionID, m.subRoles))
 
 	case toastClearMsg:
 		if msg.seq == m.toastSeq {
@@ -1426,6 +1427,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseReleaseMsg:
 		return m, m.handleMouseRelease(msg)
+
+	case tea.FocusMsg:
+		if m.btw.open {
+			return m, m.btw.input.Focus()
+		}
+		return m, m.input.Focus()
+
+	case tea.BlurMsg:
+		m.input.Blur()
+		m.btw.input.Blur()
+		return m, nil
 
 	default:
 		// Forward non-key messages (e.g. cursor.BlinkMsg) to the active textarea so the

@@ -129,7 +129,6 @@ func newBtwModal() btwModal {
 		}
 		return "  "
 	})
-	ta.Focus()
 
 	km := textarea.DefaultKeyMap()
 	km.InsertNewline = key.NewBinding(
@@ -154,6 +153,26 @@ func newBtwModal() btwModal {
 		follow: true,
 		input:  ta,
 	}
+}
+
+// focusBtw moves textarea focus from the main composer into the /btw drawer and
+// returns the /btw cursor's blink command so its cursor is visible and blinking.
+func (m *model) focusBtw() tea.Cmd {
+	m.input.Blur()
+	m.btw.open = true
+	m.btw.follow = true
+	return m.btw.input.Focus()
+}
+
+// focusMain returns textarea focus from the /btw drawer back to the main
+// composer and returns the main cursor's blink command so the main cursor is
+// immediately visible, focused, and blinking.
+func (m *model) focusMain() tea.Cmd {
+	m.btw.open = false
+	m.btw.input.Blur()
+	m.focusMode = false
+	m.focusKey = ""
+	return m.input.Focus()
 }
 
 func (b *btwModal) hasActivity() bool {
@@ -211,18 +230,16 @@ func (m *model) handleBtwCommand(arg string) tea.Cmd {
 			return m.showToast("no active /btw session")
 		}
 		m.closeBtwSession()
-		return m.showToast("✓ closed /btw side session")
+		return tea.Batch(m.focusMain(), m.showToast("✓ closed /btw side session"))
 	case low == "new" || strings.HasPrefix(low, "new "):
 		q := strings.TrimSpace(arg[3:])
 		m.closeBtwSession()
 		m.closeModals()
-		m.btw.open = true
-		m.btw.follow = true
-		m.btw.input.Focus()
+		focusCmd := m.focusBtw()
 		if q != "" {
-			return m.submitBtwQuestion(q)
+			return tea.Batch(focusCmd, m.submitBtwQuestion(q))
 		}
-		return m.showToast("✦ started fresh /btw session")
+		return tea.Batch(focusCmd, m.showToast("✦ started fresh /btw session"))
 	}
 
 	// If the main session changed since the last /btw fork, reset the stale fork.
@@ -231,12 +248,11 @@ func (m *model) handleBtwCommand(arg string) tea.Cmd {
 	}
 
 	m.closeModals()
-	m.btw.open = true
-	m.btw.input.Focus()
+	focusCmd := m.focusBtw()
 	if arg != "" {
-		return m.submitBtwQuestion(arg)
+		return tea.Batch(focusCmd, m.submitBtwQuestion(arg))
 	}
-	return nil
+	return focusCmd
 }
 
 // submitBtwQuestion sends a question (or follow-up) inside the /btw session.
@@ -485,27 +501,22 @@ func (m *model) handleBtwModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 	switch k {
 	case "esc":
-		m.btw.open = false
-		return m, nil
+		return m, m.focusMain()
 
 	case "ctrl+c":
 		if m.btw.busy {
 			m.cancelBtwTurn()
 			return m, m.showToast("stopping /btw…")
 		}
-		m.btw.open = false
-		return m, m.handleCtrlC()
+		return m, tea.Batch(m.focusMain(), m.handleCtrlC())
 
 	case "ctrl+w":
 		m.closeBtwSession()
-		return m, m.showToast("✓ closed /btw side session")
+		return m, tea.Batch(m.focusMain(), m.showToast("✓ closed /btw side session"))
 
 	case "ctrl+n":
 		m.closeBtwSession()
-		m.btw.open = true
-		m.btw.follow = true
-		m.btw.input.Focus()
-		return m, m.showToast("✦ fresh /btw fork ready")
+		return m, tea.Batch(m.focusBtw(), m.showToast("✦ fresh /btw fork ready"))
 
 	case "ctrl+y", "cmd+c", "super+c":
 		if m.btw.input.HasSelection() {
@@ -542,20 +553,17 @@ func (m *model) handleBtwModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch {
 		case low == "/close" || low == "/clear" || low == "/reset" || low == "/discard":
 			m.closeBtwSession()
-			return m, m.showToast("✓ closed /btw side session")
+			return m, tea.Batch(m.focusMain(), m.showToast("✓ closed /btw side session"))
 		case low == "/new" || strings.HasPrefix(low, "/new "):
 			q := strings.TrimSpace(trimmed[4:])
 			m.closeBtwSession()
-			m.btw.open = true
-			m.btw.follow = true
-			m.btw.input.Focus()
+			focusCmd := m.focusBtw()
 			if q != "" {
-				return m, m.submitBtwQuestion(q)
+				return m, tea.Batch(focusCmd, m.submitBtwQuestion(q))
 			}
-			return m, m.showToast("✦ fresh /btw fork ready")
+			return m, tea.Batch(focusCmd, m.showToast("✦ fresh /btw fork ready"))
 		case low == "/btw" || low == "/hide" || low == "/minimize":
-			m.btw.open = false
-			return m, nil
+			return m, m.focusMain()
 		}
 		return m, m.submitBtwQuestion(trimmed)
 	}
